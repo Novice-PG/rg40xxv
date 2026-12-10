@@ -5,8 +5,9 @@ a small, keyboard-free handheld that boots straight into a usable desktop, runs
 RetroArch and PPSSPP with the built-in gamepad, and suspends on the power key.
 
 Status: builds and runs on hardware. Board support is proposed upstream to
-`armbian/build`; this repository carries the board files, the user patches and
-the notes until that lands.
+`armbian/build` in [PR #11806](https://github.com/armbian/build/pull/11806);
+this repository carries the board files, the user patches and the notes until
+that lands.
 
 ![Anbernic RG40XX V](images/rg40xxv.png)
 
