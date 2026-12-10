@@ -1,0 +1,70 @@
+#!/bin/sh
+# RG40XX V terminal launcher (xterm since A81).
+#
+# i3's exec does not reliably give us a place to export environment, so
+# this wrapper is the ONE spot that prepares the terminal:
+#   - XMODIFIERS/GTK_IM_MODULE/QT_IM_MODULE: without XMODIFIERS no X
+#     client ever opens an XIM input context, fcitx5 ends up with 0 ICs
+#     and every Controller1 call is a no-op (measured on hardware) - the
+#     OSK's 中/英 key would be dead.
+#
+# A81 back to xterm: urxvt (A52) bottom-anchors while SHRINKING but keeps
+# the buffer anchored at the TOP when the window grows back, so closing
+# the on-screen keyboard left the prompt in the middle of a full-height
+# window (measured: a ghost prompt on row 0 and the live one at row 12 of
+# 28).  The A63 workaround in rg40xxv-osk-frame sent Ctrl+L after every
+# restore to paper over that, which also cleared the user's output.
+# xterm with `resizeGravity: SouthWest` anchors at the bottom in BOTH
+# directions: shrinking shows the tail above the keys, growing adds rows
+# at the top and keeps the prompt on the last row.  Verified on hardware
+# 2026-12-07: `seq 1 45`, open/close the OSK - output intact, prompt at
+# the bottom, no ghost.
+#
+# A61: -geometry 80x30 keeps xterm at a fixed 30-line start; i3 only ever
+# shrinks it (full ~29 lines).  Positional, so a caller-passed -geometry
+# later on still wins.
+#
+# Colours live in ~/.Xresources (rewritten by rg40xxv-theme on every
+# day/night switch); fonts and the CJK fallback live in
+# /etc/X11/app-defaults/XTerm.
+[ -z "$XMODIFIERS" ] && XMODIFIERS=@im=fcitx
+[ -z "$GTK_IM_MODULE" ] && GTK_IM_MODULE=fcitx
+[ -z "$QT_IM_MODULE" ] && QT_IM_MODULE=fcitx
+export XMODIFIERS GTK_IM_MODULE QT_IM_MODULE
+
+# A9: 9pt is the 640x480 reading size.  On a 1080p HDMI desktop that same
+# 9pt is ~1/3 of the physical size, so double the point size (96dpi keeps
+# -fs in points: 18pt = 24px).  A caller's later -fs still wins because it
+# comes after this one on the command line.
+scale=$(cat /tmp/rg40xxv-ui-scale 2>/dev/null || echo 1)
+case "$scale" in 1|2) ;; *) scale=1 ;; esac
+
+# Debounce repeated launches.  $mod+Return is a plain i3 binding, and when
+# START (Mod4) is held on the gamepad a held/repeating A (Enter) fires it
+# dozens of times: one real-device run opened 21 xterms in five seconds,
+# which then tiled the workspace into 84px slivers and made the app the
+# user had actually opened (Firefox) invisible.  First press wins; presses
+# within 1.5s are the same held key.  A deliberate second terminal opened
+# later still gets its own window.
+STAMP=/tmp/rg40xxv-xterm.stamp
+# (A134) Compare on a MONOTONIC clock.  `date +%s%N` is wall time and an
+# NTP step backwards (common right after boot) makes now-prev negative,
+# which is "less than 1.5s" for as long as the clock stays behind the last
+# stamp - every terminal launch then silently does nothing.  /proc/uptime
+# cannot move backwards; the "u" prefix marks the format so a stamp left
+# by an older image is simply ignored once instead of blocking.
+now=$(awk '{printf "%d", $1*1000}' /proc/uptime 2>/dev/null)
+prev=$(cat "$STAMP" 2>/dev/null)
+case "$prev" in u[0-9]*) prev=${prev#u} ;; *) prev=0 ;; esac
+case "$now" in ''|*[!0-9]*) now=0 ;; esac
+case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+if [ "$now" -gt 0 ] && [ "$prev" -gt 0 ]; then
+	if [ $((now - prev)) -lt 1500 ]; then
+		exit 0
+	fi
+fi
+[ "$now" -gt 0 ] && printf 'u%s\n' "$now" > "$STAMP" 2>/dev/null
+
+exec xterm -geometry 80x30 -xrm 'XTerm*resizeGravity: SouthWest' \
+	-fs "$((9 * scale))" "$@"
+

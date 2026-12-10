@@ -1,0 +1,382 @@
+#!/usr/bin/python3
+# RG40XXV: forward H700 Gamepad events to a virtual keyboard+mouse (uinput).
+# Lets the face buttons/dpad/stick drive an X11 desktop (i3, on-screen keyboard).
+#
+# Mapping (KEYMAP below is authoritative - labels are what is PRINTED on
+# the shell, measured with listen_pad.py; the buttons are wired Xbox-order
+# but the shell print is reversed, so "printed A" = BTN_EAST = 305 and
+# "printed B" = BTN_SOUTH = 304. An earlier revision of this header listed
+# the raw codes as if they were the labels and had A/B and X/Y swapped:
+# it read "A(304) -> Enter" while the code maps 304 -> Esc. Fixed here.)
+#   dpad           -> arrow keys
+#   printed A(305) -> Enter        printed B(304) -> Escape
+#   printed Y(307) -> Space        printed X(308) -> Tab
+#   L1(310)        -> mouse left (hold)    R1(311) -> mouse right (hold)
+#   L2(312)        -> PageUp       R2(313) -> PageDown
+#   Select(314)    -> Left Shift   Start(315) -> Super/Mod4
+#                   (Shift is only reachable in practice together with Start,
+#                    because SELECT and START are both thumb buttons: holding
+#                    both frees the index fingers, so Mod4+Shift+L2/R2 works
+#                    while Mod4+Shift+face/dpad does not. See wifi_diag.txt)
+#   L3(317)        -> mouse left click
+#   Menu(316)      -> F13 (i3 binds XF86Tools -> toggle the on-screen
+#                    keyboard via /usr/local/bin/rg40xxv-kbd-toggle; service
+#                    runs headless with no X display, so it must not spawn X apps)
+#   left stick     -> mouse movement (relative, quadratic easing)
+#
+# --- on-screen keyboard mode --------------------------------------------
+# rg40xxv-kbd-toggle drops /tmp/rg40xxv-osk for as long as xvkbd runs. While
+# that file exists A stops being Enter and becomes a left click, so a press
+# types whatever key the pointer is sitting on. The d-pad is deliberately
+# IGNORED here: it used to push the pointer at 500 px/s, which turned
+# picking a key on a 640 px keyboard into a matter of luck. Discrete
+# key-to-key stepping is done by /usr/local/bin/rg40xxv-osk-nav (it runs
+# inside the i3 session, where DISPLAY exists, and opens the same evdev
+# node - evdev reads are not exclusive) which warps the pointer onto the
+# centre of the next key; see that script's header for the split of
+# duties. Everything else keeps its normal meaning; the file is re-read
+# every 10 ms tick, so closing the keyboard restores arrow keys with no
+# restart of this service.
+#
+# The original gamepad device is NOT grabbed, so games still see raw events.
+
+import os
+import select
+import subprocess
+import sys
+import time
+
+from evdev import InputDevice, UInput, ecodes, list_devices
+
+PAD_NAME = "H700 Gamepad"
+TICK = 0.01           # 100 Hz mouse loop
+DEADZONE = 350        # stick deadzone (range is -1800..1800)
+MAX_SPEED = 3         # px per tick at full deflection on the 640px panel.
+                      # Was 6 = 600 px/s at 100 Hz (a full screen-width per
+                      # second) which felt uncontrollable for ordinary desktop
+                      # pointing - the "non-FLAG mode too fast" bug.  3 halves
+                      # it to 300 px/s; slow-end precision comes from the
+                      # sub-pixel carry in the movement block below.
+#
+# On the 1080p HDMI output 300 px/s takes 6.4s to cross the screen (same
+# hand movement used to cross 640px in 2.1s), so the speed is multiplied by
+# the screen-width factor in /tmp/rg40xxv-pointer-scale (1 = panel, 3 =
+# 1920px).  It is re-read once a second so plugging HDMI in/out retunes the
+# stick without restarting this service.
+POINTER_SCALE_FILE = "/tmp/rg40xxv-pointer-scale"
+
+OSK_FLAG = "/tmp/rg40xxv-osk"   # created/removed by rg40xxv-kbd-toggle
+
+# While the on-screen keyboard is up the d-pad is swallowed here - the
+# pointer steps are done by rg40xxv-osk-nav, one key per press - and the
+# printed A stops being Enter and clicks instead, which types the
+# highlighted key. MENU dismisses the keyboard. No X connection is needed to know the
+# state: the flag file is written by rg40xxv-kbd-toggle, which does have
+# DISPLAY.
+DPAD = (544, 545, 546, 547)   # UP / DOWN / LEFT / RIGHT
+SELECT_CODE = 314             # SELECT -> Left Shift
+SELECT_TAP_MAX = 0.8          # a SELECT "tap" = held <=0.8s with no other
+                              # key pressed meanwhile (see fire_select_nav)
+SELECT_NAV = "/usr/local/bin/rg40xxv-select-nav"
+CYCLE_KEYS = (312, 313)       # L2/R2 -> PageUp/PageDown (i3: focus prev/next)
+
+# START *held* -> the window bar (rg40xxv-winlist, a rofi window switcher).
+# START already means $mod and START+printed-A means "new terminal", so the
+# key cannot be held back to time the hold: Super goes out the moment it is
+# pressed and only then does the clock start.  A hold counts as "long" when
+# nothing else was pressed in between (StartHold.other_key) and it has lasted
+# START_HOLD_MIN - a chord press never gets anywhere near that.
+START_CODE = 315
+START_HOLD_MIN = 0.7          # seconds held before the window bar opens
+START_WINLIST = "/usr/local/bin/rg40xxv-winlist"
+
+KEYMAP = {
+    544: ecodes.KEY_UP,       # BTN_DPAD_UP
+    545: ecodes.KEY_DOWN,     # BTN_DPAD_DOWN
+    546: ecodes.KEY_LEFT,     # BTN_DPAD_LEFT
+    547: ecodes.KEY_RIGHT,    # BTN_DPAD_RIGHT
+    # Labels are what is printed on the shell, verified by reading evdev
+    # directly (listen_pad.py): the buttons are wired Xbox-order
+    # (BTN_SOUTH=bottom, BTN_EAST=right) but the shell is printed the other
+    # way round, so the printed A is BTN_EAST and the printed B is
+    # BTN_SOUTH.  Mapping by *label* makes START+printed-B the "back out"
+    # chord (Esc -> i3 kill) and START+printed-A the confirm chord
+    # (Enter -> new xterm); going by raw code would have it backwards.
+    304: ecodes.KEY_ESC,      # printed B (BTN_SOUTH, bottom)
+    305: ecodes.KEY_ENTER,    # printed A (BTN_EAST, right)
+    307: ecodes.KEY_SPACE,    # printed Y (BTN_NORTH, top)
+    308: ecodes.KEY_TAB,      # printed X (BTN_WEST, left)
+    312: ecodes.KEY_PAGEUP,   # L2
+    313: ecodes.KEY_PAGEDOWN, # R2
+    314: ecodes.KEY_LEFTSHIFT, # SELECT -> Shift (pairs with START/Mod4)
+    315: ecodes.KEY_LEFTMETA, # START -> i3 $mod
+    316: ecodes.KEY_F13,      # MENU -> i3 toggles the on-screen keyboard
+    317: ecodes.BTN_LEFT,     # L3 stick press -> left click
+}
+
+BTN_LEFT_HOLD = 310   # L1 -> hold left mouse
+BTN_RIGHT_HOLD = 311  # R1 -> hold right mouse
+BTN_MENU = 316        # (handled via KEYMAP F13; kept for clarity)
+
+ABS_X, ABS_Y = 0, 1
+
+
+def find_pad():
+    for path in sorted(list_devices()):
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == PAD_NAME:
+            return dev
+        dev.close()
+    return None
+
+
+class StartHold:
+    """Recognise "START held down alone" as a long press.
+
+    START is i3's $mod, so it has to reach X immediately or START+printed-A
+    (new terminal) and every other chord would stop working.  The long press
+    is therefore detected *after* the fact, and when it fires two things
+    happen: Super is released right away - otherwise every arrow used to move
+    around the window bar would arrive as Super+arrow and i3 would swallow it
+    - and the real keyup is swallowed too, so a long press never leaves a
+    stray Super release behind for the next key press to trip over.
+    """
+
+    def __init__(self, delay, on_fire):
+        self.delay = delay
+        self.on_fire = on_fire
+        self.t0 = 0.0
+        self.held = False
+        self.chord = False      # another key went down while START did
+        self.fired = False
+        self.swallow_up = False  # $mod was already released when we fired
+
+    def press(self, now):
+        if not self.held:
+            self.t0 = now
+            self.chord = False
+            self.fired = False
+            self.swallow_up = False
+        self.held = True
+
+    def other_key(self):
+        """Called for every key that goes down other than START itself."""
+        if self.held:
+            self.chord = True
+
+    def tick(self, now, enabled=True):
+        """Fire once the hold turns long.  Returns True when it did.
+
+        `enabled` lets the caller veto it (the on-screen keyboard is up,
+        where spawning a switcher on top of xvkbd only makes a mess) -
+        same rule SELECT's tap already follows.
+        """
+        if (enabled and self.held and not self.chord and not self.fired
+                and now - self.t0 >= self.delay):
+            self.fired = True
+            self.swallow_up = True
+            self.on_fire()
+            return True
+        return False
+
+    def release(self):
+        """START went up.  True = suppress the Super keyup."""
+        swallow = self.swallow_up
+        self.held = False
+        self.swallow_up = False
+        return swallow
+
+
+def main():
+    pad = None
+    while pad is None:
+        pad = find_pad()
+        if pad is None:
+            time.sleep(1)
+    print("gp2kb: using %s (%s)" % (pad.path, pad.name), flush=True)
+
+    keys = set(KEYMAP.values())
+    keys.update([ecodes.BTN_LEFT, ecodes.BTN_RIGHT])
+    ui = UInput({ecodes.EV_KEY: list(keys), ecodes.EV_REL: [ecodes.REL_X, ecodes.REL_Y]},
+                name="rg40xxv-kbdmouse", version=0x1)
+
+    stick_x = stick_y = 0.0
+    acc_x = acc_y = 0.0       # sub-pixel carry for the mouse deltas
+    last_abs = {ABS_X: 0, ABS_Y: 0}
+    select_held = False
+    select_t0 = 0.0           # when SELECT went down (tap timing)
+    select_tap_ok = True      # no other key pressed while SELECT was held
+    pointer_mult = 1          # screen-width factor, refreshed once a second
+    last_scale_t = 0.0
+
+    def pointer_scale():
+        try:
+            with open(POINTER_SCALE_FILE) as f:
+                v = int(f.read().strip())
+        except (OSError, ValueError):
+            return 1
+        return v if 1 <= v <= 4 else 1
+
+    def fire_winlist():
+        # $mod must go up before the list appears: rofi needs the arrow keys
+        # for itself and i3 would eat Super+arrow.
+        ui.write(ecodes.EV_KEY, ecodes.KEY_LEFTMETA, 0)
+        ui.syn()
+        # never block the 100 Hz loop on rofi (and it must not inherit this
+        # service's stdout/stderr: a Popen without DEVNULL is what hung ssh
+        # in the past)
+        subprocess.Popen(
+            [START_WINLIST],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True)
+
+    start_hold = StartHold(START_HOLD_MIN, fire_winlist)
+
+    try:
+        while True:
+            r, _, _ = select.select([pad], [], [], TICK)
+            now = time.monotonic()
+            if now - last_scale_t >= 1.0:
+                pointer_mult = pointer_scale()
+                last_scale_t = now
+            # re-read every tick: opening/closing the OSK must take effect
+            # immediately, without restarting this service
+            osk = os.path.exists(OSK_FLAG)
+            # START may be held with no further events at all, so the long
+            # press has to be checked every tick, not only when one arrives
+            start_hold.tick(time.monotonic(), enabled=not osk)
+            if r:
+                for ev in pad.read():
+                    if ev.type == ecodes.EV_KEY:
+                        code = ev.code
+                        if ev.value == 1 and code != START_CODE:
+                            # anything else going down while START is held
+                            # makes it a chord, never a long press
+                            start_hold.other_key()
+                        if (ev.value == 1 and code != SELECT_CODE and
+                                select_held):
+                            # SELECT is Shift; any other key while it is held
+                            # is a chord, so releasing SELECT must not also
+                            # fire the desktop "select first icon" tap.  This
+                            # used to run only after the shoulder-button
+                            # branches below, so SELECT+L1/R1 left the tap
+                            # armed even though a key had been pressed.
+                            select_tap_ok = False
+                        if code == BTN_LEFT_HOLD:
+                            ui.write(ecodes.EV_KEY, ecodes.BTN_LEFT, ev.value)
+                            ui.syn()
+                            continue
+                        if code == BTN_RIGHT_HOLD:
+                            ui.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, ev.value)
+                            ui.syn()
+                            continue
+                        if osk and code in DPAD:
+                            # swallow it: rg40xxv-osk-nav reads the same
+                            # device and steps the selection one key per
+                            # press. Emitting a mouse delta as well would
+                            # drag the pointer off the key it just picked.
+                            continue
+                        if code == SELECT_CODE and ev.value in (0, 1):
+                            # SELECT itself still goes out as Shift; this is
+                            # only so chords can be recognised.
+                            if ev.value:
+                                if not select_held:
+                                    select_t0 = time.monotonic()
+                                    select_tap_ok = True
+                                select_held = True
+                            else:
+                                select_held = False
+                                # SELECT *tap* = "give the desktop a selection
+                                # so the d-pad works" (pcmanfm's icon view
+                                # ignores arrows until one icon is selected -
+                                # measured). Chords (SELECT+L2/R2, SELECT+face)
+                                # set select_tap_ok = False below and keep
+                                # their meaning; so does a hold longer than
+                                # SELECT_TAP_MAX, which is how you aim a
+                                # modifier at a slow keypress.
+                                if (select_tap_ok and not osk and
+                                        time.monotonic() - select_t0 <=
+                                        SELECT_TAP_MAX):
+                                    # never block the 100 Hz loop on xdotool
+                                    subprocess.Popen(
+                                        [SELECT_NAV],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL,
+                                        start_new_session=True)
+                        if osk and select_held and code in CYCLE_KEYS:
+                            # SELECT+L2/R2 is the window-cycle chord (i3 binds
+                            # Shift+PageUp/PageDown to focus prev/next).
+                            # Cycling while the OSK is up would move i3's focus
+                            # onto another window while xvkbd keeps typing into
+                            # the one it was pinned to at launch - two windows
+                            # disagreeing about which one is being typed into.
+                            # So the chord stays inert until the keyboard is
+                            # closed; plain L2/R2 still scroll xterm.
+                            continue
+                        if osk and code == 305:
+                            # printed A clicks (types the highlighted xvkbd
+                            # key) instead of sending Enter to the
+                            # application it would otherwise go to
+                            ui.write(ecodes.EV_KEY, ecodes.BTN_LEFT,
+                                     1 if ev.value else 0)
+                            ui.syn()
+                            continue
+                        if code == START_CODE:
+                            if ev.value == 1:
+                                start_hold.press(time.monotonic())
+                            elif ev.value == 0 and start_hold.release():
+                                # the long press already released $mod when
+                                # it fired; drop this keyup so X never sees a
+                                # Super release that has no press behind it
+                                continue
+                        mapped = KEYMAP.get(code)
+                        if mapped is not None and ev.value in (0, 1):
+                            ui.write(ecodes.EV_KEY, mapped, ev.value)
+                            ui.syn()
+                    elif ev.type == ecodes.EV_ABS:
+                        if ev.code in (ABS_X, ABS_Y):
+                            last_abs[ev.code] = ev.value
+            # stick -> mouse velocity while deflected (quadratic easing:
+            # slow near center for precision, fast at full tilt). Integer
+            # part is emitted this tick, the fraction carries over: with
+            # plain int() every deflection below ~sqrt(1/MAX_SPEED) of
+            # full tilt truncated to 0 px and the precise end of the
+            # range was simply dead.
+            stick_x, stick_y = last_abs[ABS_X], last_abs[ABS_Y]
+            speed = MAX_SPEED * pointer_mult
+            if abs(stick_x) > DEADZONE:
+                n = stick_x / 1800.0
+                acc_x += n * abs(n) * speed
+            else:
+                acc_x = 0.0
+            if abs(stick_y) > DEADZONE:
+                n = stick_y / 1800.0
+                acc_y += n * abs(n) * speed
+            else:
+                acc_y = 0.0
+            dx = int(acc_x)   # truncates toward 0: sign already in acc
+            dy = int(acc_y)
+            acc_x -= dx
+            acc_y -= dy
+            if dx or dy:
+                ui.write(ecodes.EV_REL, ecodes.REL_X, dx)
+                ui.write(ecodes.EV_REL, ecodes.REL_Y, dy)
+                ui.syn()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            ui.close()
+            pad.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,125 @@
+#!/bin/sh
+# A156: X session for the standalone PPSSPP UI (separate from RetroArch).
+#
+# The launcher writes a "ppsspp" request, exits, and the session runs this
+# script under startx.  PPSSPP gets the whole display (and reads the gamepad
+# directly because the session stops gp2kb first).  A long MENU press quits:
+# the SDL build has no window manager close button, so
+# rg40xxv-ppsspp-exit watches the gamepad for that gesture.
+xsetroot -solid '#0b1220' 2>/dev/null || true
+
+# A157: nothing from this session may print on tty1; keep it in a log.
+exec >>/tmp/rg40xxv-ppsspp.log 2>&1
+
+# A157: drop helpers left by an aborted previous launch.
+pkill -x unclutter 2>/dev/null || true
+pkill -f 'rg40xxv-ppsspp-exit' 2>/dev/null || true
+
+# A157: the udev HDMI service restarts getty@tty1 when the UI scale changes.
+# That is right for i3, but here it would kill the running emulator.  The
+# flag tells rg40xxv-hdmi to leave this session alone; SDL fullscreen tracks
+# the new mode itself.
+: > /tmp/rg40xxv-no-scale-restart
+
+# Mali-G31/Panfrost on this kernel hangs ("gpu sched timeout") with PPSSPP's
+# buffered renderer, leaving the emulator stuck on a frozen first frame.
+# Disabling AFBC works around the tiler fault on Bifrost.  Measured on the
+# real device: 4 FPS/frozen -> 61 FPS in GTA: Vice City Stories.
+export PAN_MESA_DEBUG=noafbc
+
+# A157: SDL3's native PipeWire audio backend underruns on this board even
+# when the rest of the system is fine (RetroArch/other emulators are clean).
+# Use the PulseAudio protocol (pipewire-pulse) like everything else.
+export SDL_AUDIODRIVER=pulseaudio
+
+# A159: Panfrost reports desktop GL 3.1 (GLSL 140), but PPSSPP 2.0 emits
+# floatBitsToInt/uintBitsToFloat in some uber shaders, which GLSL 140 does
+# not have.  Those shaders fail to compile and games render garbage or fail
+# to draw (God of War title screen was a brown triangle soup).  Advertising
+# GL 3.3 / GLSL 330 makes PPSSPP emit 330 shaders, which Mesa compiles fine.
+export MESA_GL_VERSION_OVERRIDE=3.3
+export MESA_GLSL_VERSION_OVERRIDE=330
+
+# The SDL/ImGui cursor flashes while PPSSPP redraws.  This is a handheld, so
+# hide the X pointer entirely; it reappears the moment the mouse moves
+# (desktop use), and unclutter hides it again.
+if command -v unclutter >/dev/null 2>&1; then
+    unclutter -idle 0 -root >/dev/null 2>&1 &
+    UNCLUTTER=$!
+fi
+
+# Same display policy as the desktop/launcher: native 1080p on HDMI, DSI
+# when unplugged.
+/usr/local/bin/rg40xxv-hdmi apply >>/tmp/rg40xxv-hdmi-x.log 2>&1 || true
+sleep 0.5
+
+APP=/opt/ppsspp/root/AppRun
+[ -x "$APP" ] || APP=/opt/ppsspp/AppRun
+[ -x "$APP" ] || exit 0
+
+# Point PPSSPP's "memory stick" at a writable directory whose PSP/GAME
+# entry links to the ROM card, so opening Games -> Browse lands directly on
+# the PSP library (and saves stay on the internal card).  The first
+# existing platform folder wins, matching the launcher's ROM roots.
+MEM="$HOME/.local/share/ppsspp-memstick"
+mkdir -p "$MEM/PSP"
+for d in /mnt/sd2/ROMS/PSP /mnt/sd2/Roms/PSP /mnt/roms/PSP; do
+    if [ -d "$d" ]; then
+        ln -sfn "$d" "$MEM/PSP/GAME"
+        break
+    fi
+done
+
+# A157: the default 256-sample audio buffer is far too small for this CPU;
+# PPSSPP's audio thread underruns while the emulator renders a heavy game.
+# 1024 samples (~23 ms at 44.1 kHz) is still low-latency but survives frame
+# spikes.  PPSSPP rewrites this file on exit, so patch it on every launch.
+INI="$MEM/PSP/SYSTEM/ppsspp.ini"
+if [ -f "$INI" ]; then
+    sed -i 's/^AudioBufferSize = .*/AudioBufferSize = 1024/' "$INI" 2>/dev/null || true
+fi
+
+# A160: the vendor PPSSPP on the stock card is a *GLES* client on the
+# proprietary libmali driver, which is why it can run 2x resolution with
+# buffer effects at full speed.  On mainline Panfrost the same settings
+# collapse to ~15 fps, so keep the correct visuals (buffer effects ON)
+# and let auto-frameskip decouple emulation speed from the weak GPU.
+# VSync off avoids the 60->30 half-rate lock seen in God of War.
+if [ -f "$INI" ]; then
+    for kv in "SkipBufferEffects = False" "VerticalSync = False" \
+              "AutoFrameSkip = True" "FrameSkip = 1" \
+              "SoftwareSkinning = True" "AnisotropyLevel = 0" \
+              "ReplaceTextures = False"; do
+        key=${kv%% = *}
+        if grep -q "^$key = " "$INI" 2>/dev/null; then
+            sed -i "s/^$key = .*/$kv/" "$INI" 2>/dev/null || true
+        else
+            sed -i "/^\[Graphics\]/a $kv" "$INI" 2>/dev/null || true
+        fi
+    done
+fi
+
+# A160: PPSSPP 2.0 auto-detects the H700 pad and maps L/R to the *triggers*
+# (keycodes 194/195).  The stock card's controls.ini maps them to the
+# shoulder buttons (L=193, R=192).  Fix the known-bad auto map only, so a
+# deliberate remap by the user is left alone.
+CTL="$MEM/PSP/SYSTEM/controls.ini"
+if [ -f "$CTL" ] && grep -q '^[LR] = .*10-19[45]' "$CTL"; then
+    sed -i -e 's/^L = .*/L = 1-45,10-193/' -e 's/^R = .*/R = 1-51,10-192/' "$CTL" 2>/dev/null || true
+fi
+
+/usr/local/bin/rg40xxv-ppsspp-exit >/tmp/rg40xxv-ppsspp-exit.out 2>&1 &
+hot=$!
+
+# A160: boot the ISO chosen on the launcher's PSP platform page directly.
+# Empty file (the "PPSSPP" app card) just opens the PPSSPP UI.
+GAME=""
+if [ -f /tmp/rg40xxv-ppsspp-game ]; then
+    GAME=$(sed -n '1p' /tmp/rg40xxv-ppsspp-game 2>/dev/null)
+fi
+set -- --fullscreen --memstick="$MEM"
+[ -n "$GAME" ] && [ -f "$GAME" ] && set -- "$@" "$GAME"
+"$APP" "$@" >>/tmp/rg40xxv-ppsspp.log 2>&1
+kill "$hot" 2>/dev/null || true
+[ -n "$UNCLUTTER" ] && kill "$UNCLUTTER" 2>/dev/null || true
+rm -f /tmp/rg40xxv-no-scale-restart

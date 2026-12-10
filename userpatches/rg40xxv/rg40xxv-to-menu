@@ -1,0 +1,6 @@
+#!/bin/sh
+# A151: desktop icon action - leave the graphical session and return to the
+# tty1 boot menu.  Restarting getty is what guarantees a clean menu: simply
+# ending i3 could leave the VT on a stale console buffer.  getty restart is
+# also what rg40xxv-console-restore expects (the menu retries its flock).
+exec sudo -n systemctl restart getty@tty1.service

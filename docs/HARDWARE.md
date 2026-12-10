@@ -1,0 +1,77 @@
+# Hardware notes
+
+## Device
+
+| Part | Detail |
+|---|---|
+| SoC | Allwinner H700 (sun50iw9), 4x Cortex-A53 |
+| GPU | Mali-G31 MP2, Panfrost on mainline |
+| VPU | Cedrus, H.264/HEVC decode through V4L2 stateless |
+| RAM | 1 GB LPDDR3 or LPDDR4 (two production batches) |
+| Display | 4" 640x480 IPS, MIPI-DSI, 2-lane |
+| Touch | none |
+| PMIC | AXP717 |
+| Charger | AXP717 |
+| WiFi/BT | RTL8821CS, SDIO, shared antenna |
+| Audio | H700 codec, speaker, 3.5 mm jack |
+| Storage | microSD slot 1 (boot), microSD slot 2 |
+| Video out | mini-HDMI |
+| Input | d-pad, ABXY, L1/L2/R1/R2, Start, Select, Menu, analog stick, RGB LED |
+
+## Memory batches
+
+Anbernic shipped the board with LPDDR3 and later with LPDDR4. The DRAM setup
+lives in the U-Boot defconfig, so the images are not interchangeable:
+
+- `anbernic_rg40xxv_defconfig` — LPDDR3
+- `anbernic_rg40xxv_ddr4_defconfig` — LPDDR4
+
+## Panel
+
+Two panel batches exist. They share the panel driver but need different init
+sequences:
+
+- `anbernic,rg40xx-panel.panel`
+- `anbernic,rg40xx-v2-panel.panel`
+
+The default device tree uses the v2 firmware. The `.panel` files are generated
+from the panel vendor's init sequence with kikuchan98's panel firmware
+generator; they are data, not GPL source, and they live in `bsp-cli` under
+`lib/firmware/panels/`.
+
+## Power and suspend
+
+Pressing the power key briefly suspends the device. The image ships logind and
+sleep configuration so that:
+
+- a short press suspends, a long press powers off,
+- the panel and the display pipeline are gated across suspend,
+- the LCD pads are released while the panel is off (avoids leakage),
+- the USB PHY clock that was enabled during probe is disabled again.
+
+## WiFi
+
+The RTL8821CS sleeps deeply when idle, which makes mac80211 miss beacons and
+drop the link. The image ships:
+
+- `rtw88_core disable_lps_deep=Y`
+- longer `beacon_loss_count` / `probe_wait_ms`
+- scan MAC randomisation off
+- power save off on every connect
+- a driver patch that stops the chip from hiding neighbour access points from
+  scan results
+
+## HDMI
+
+Inserting a cable switches output to HDMI and turns the internal panel off.
+The resolution follows the EDID. Removing the cable restores the panel. Both
+outputs are driven by the same DRM device, so there is no dual-screen mode.
+
+## Controls and LED
+
+- The analog stick is sampled through one ADC channel and an external mux; the
+  ROCKNIX single-ADC driver exposes it as a normal input device with force
+  feedback.
+- The RGB LED around the stick is driven over I2C by an MCU. The userspace
+  helper talks to it at 15 fps; slower update rates trip the MCU watchdog and
+  the LED turns off.

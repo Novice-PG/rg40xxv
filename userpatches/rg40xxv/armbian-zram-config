@@ -1,0 +1,55 @@
+# configuration values for the armbian-zram-config service
+#
+# RG40XXV (A19 "firefox 卡死"): stock Armbian ships every line commented out,
+# so the service falls back to ZRAM_PERCENTAGE=50 -- a 488MB swap. Measured on
+# this box (docs/HARDWARE.md): Firefox alone parks ~350MB in swap at idle
+# and video playback drove it to 487.5/487.8MB *used*, i.e. swap full. Once
+# swap is full the kernel cannot reclaim, the Firefox main process goes into
+# state=D and the whole machine collapses (scp fell to ~500B/s while a fresh
+# screenshot was stuck on disk).
+#
+# Compressed-size reality check on the device (zramctl):
+#   DATA 319.1M -> COMPR 154.5M with lzo-rle (ratio 2.07), TOTAL 157.8M.
+# So the binding constraint was never the RAM budget for compressed data,
+# it was disksize (uncompressed capacity) = 488MB.
+#
+# Fix: give the swap device more *uncompressed* capacity than the machine
+# could ever page out (150% of RAM = ~1.46GB), while keeping the compressed
+# budget at a level that cannot OOM a 975MB box (60% = 585MB; realistically
+# swapping out all anon memory would only compress to ~350MB).
+#
+# enable the armbian-zram-config service?
+ENABLED=true
+
+# Zram swap enabled by default, unless set to disabled
+# SWAP=false
+
+# percentage of zram used as swap compared to physically available DRAM.
+# Huge overcommitment (300) is possible and sometimes desirable.
+ZRAM_PERCENTAGE=150
+
+# percentage of DRAM available to zram. If this amount is exceeded the zram
+# devices used for swap simply behave as if the device is full.
+MEM_LIMIT_PERCENTAGE=60
+
+# create how many zram devices max for swap
+# ZRAM_MAX_DEVICES=4
+
+# lz4 over the stock lzo-rle: same speed class on the A53, better ratio, and
+# a better ratio is what actually buys back RAM on a 975MB machine.
+SWAP_ALGORITHM=lz4
+
+# Swap priority for zram devices (higher = preferred over other swap)
+# SWAP_PRIORITY=5
+
+# Which algorithm to choose for zram based ramlog partition
+# RAMLOG_ALGORITHM=zstd
+
+# Which algorithm to choose for zram based /tmp
+# TMP_ALGORITHM=zstd
+
+# Size for zram based /tmp, total memory / 2 by default
+# TMP_SIZE=500M
+
+# If defined a separate partition will be used as zram backing device.
+# ZRAM_BACKING_DEV=/dev/nvme0n2

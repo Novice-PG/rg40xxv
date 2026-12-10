@@ -1,0 +1,113 @@
+#!/bin/bash
+# rg40xxv-exec - i3 exec wrapper that makes a FAILED startup visible.
+#
+# Issue (a) "关窗后键盘+终端失灵": a run-time SD/mmc error makes execve()
+# fail with EIO.  i3's `exec` swallows that - the bound key simply appears
+# dead and nothing on screen ever says why, so the failure looked like a
+# broken keyboard.  Every i3 `exec` line goes through this wrapper so a
+# startup failure announces itself and leaves a trace in a log.
+#
+# THE TRICK IS `shopt -s execfail`:
+#   * Without it both dash and bash EXIT when exec fails (measured on the
+#     device: `sh -c 'exec X; echo after'` never reaches the echo), so the
+#     error path below would be unreachable - the wrapper would die quietly
+#     and we would be back to the original silent failure.
+#   * With it the shell survives a failed exec and we can report it.
+#   * Crucially a SUCCESSFUL exec still replaces this shell outright, so the
+#     normal case costs one fork(2) and nothing else - no shell sits around
+#     for the lifetime of the program.
+#
+# Only execve() failures are reported (126 = found but not executable -
+# permission bit or I/O error on the media; 127 = not found).  A program
+# that starts and later exits non-zero is normal life (dmenu_run returns 1
+# when you cancel it) and must stay silent.
+
+shopt -s execfail
+
+LOG=/tmp/rg40xxv-exec.log
+# How long the banner stays up. xmessage is NOT usable for this: the X
+# server exposes 0 core fonts (measured with xlsfonts), so xmessage draws
+# CJK as octal escapes - the test screenshot read "\213\230\217..." instead
+# of the message. i3-nagbar renders through Xft/fontconfig where the 30 Noto
+# CJK faces live, and it already is the session's dialog language (the
+# $mod+Shift+e exit prompt uses it).
+MSG_TIMEOUT=30
+
+if [ $# -eq 0 ]; then
+	printf '%s  rc=-  (no command given)\n' "$(date '+%F %T')" >> "$LOG" 2>&1
+	exit 0
+fi
+
+# --- UI scale for application launches --------------------------------
+# The session's own GDK/Qt environment is 1x on purpose: pcmanfm renders
+# the DESKTOP at 1x so its icons stay a normal 48px (GDK_SCALE=2 made them
+# 96px, which the user rejected as "too big" and which looked soft because
+# the 48px artwork was being upscaled).  Every real application launch goes
+# through this wrapper, so this is the one place that opts an app into the
+# 2x UI.  Desktop icons launch through here too (via the Exec= line), which
+# is what keeps a 2x app launched from a 1x desktop.
+#
+# RG40XXV_UI_SCALE=1|2 forces a value (used by the desktop itself when it
+# is the one 1x client on an HDMI session).
+case "${RG40XXV_UI_SCALE:-auto}" in
+	1)
+		GDK_SCALE=1 GDK_DPI_SCALE=1 QT_SCALE_FACTOR=1
+		;;
+	2)
+		GDK_SCALE=2 GDK_DPI_SCALE=1 QT_SCALE_FACTOR=2 XCURSOR_SIZE=48
+		;;
+	*)
+		ui=$(cat /tmp/rg40xxv-ui-scale 2>/dev/null || echo 1)
+		case "$ui" in 2) GDK_SCALE=2 GDK_DPI_SCALE=1 QT_SCALE_FACTOR=2 XCURSOR_SIZE=48 ;;
+			*) GDK_SCALE=1 GDK_DPI_SCALE=1 QT_SCALE_FACTOR=1 ;; esac
+		;;
+esac
+export GDK_SCALE GDK_DPI_SCALE QT_SCALE_FACTOR
+[ -n "${XCURSOR_SIZE:-}" ] && export XCURSOR_SIZE
+
+# Success never returns: the shell is replaced by the program itself.
+exec "$@"
+rc=$? # reached only when execve() failed
+
+ts=$(date '+%F %T')
+{
+	printf '%s  rc=%s  cmd=%s\n' "$ts" "$rc" "$*"
+	# What the shell could see of the target - helpful when the media is
+	# the culprit (a normal file with the exec bit gone reads fine here
+	# but cannot be executed, and an EIO'd one fails even this).
+	resolved=$(command -v -- "$1" 2>/dev/null || printf '%s' "$1")
+	if [ -n "$resolved" ] && [ -e "$resolved" ]; then
+		printf '        -> %s\n' "$(ls -ld -- "$resolved" 2>&1 | head -1)"
+	fi
+} >> "$LOG" 2>&1
+
+# One short line: i3-nagbar is single-line and the screen is 640px wide, so
+# only the basename fits with room to spare. The full argv is in the log.
+short=${1##*/}
+case $rc in
+	126) why="无法执行，存储卡读写故障？" ;;
+	127) why="找不到程序" ;;
+	*)   why="启动失败" ;;
+esac
+
+if command -v i3-nagbar >/dev/null 2>&1 && [ -n "$DISPLAY" ]; then
+	i3-nagbar -t warning \
+		-m "程序未能启动：${short}（${why}，错误码 ${rc}）" \
+		>/dev/null 2>&1 &
+	npid=$!
+	# Auto-dismiss, but only kill OUR banner: after 30s the pid may have
+	# been recycled, so re-read /proc before touching it.
+	(
+		sleep "$MSG_TIMEOUT"
+		if [ -r "/proc/$npid/cmdline" ] &&
+			tr '\0' ' ' < "/proc/$npid/cmdline" 2>/dev/null | grep -q i3-nagbar; then
+			kill "$npid" 2>/dev/null
+		fi
+	) >/dev/null 2>&1 &
+elif [ -n "$DISPLAY" ] && command -v xmessage >/dev/null 2>&1; then
+	# Fallback: ASCII only - xmessage cannot draw CJK on this X server.
+	xmessage -center -timeout "$MSG_TIMEOUT" -buttons "ok:0" \
+		"Failed to start: ${short} (code ${rc})" >/dev/null 2>&1 || true
+fi
+
+exit "$rc"

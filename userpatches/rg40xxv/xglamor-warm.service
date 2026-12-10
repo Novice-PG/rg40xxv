@@ -1,0 +1,15 @@
+[Unit]
+Description=X/GL stack page-cache warmup (replay of Xorg dlopen chain)
+DefaultDependencies=no
+After=local-fs.target systemd-user-sessions.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/xglamor_warm.py
+Nice=19
+IOSchedulingClass=idle
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

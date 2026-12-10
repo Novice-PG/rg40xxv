@@ -1,0 +1,62 @@
+#!/bin/bash
+# rg40xxv-select-nav - SELECT key tap helper.
+#
+# Why this exists (real-device report: "十字键无法进行选择移动，必须先
+# 鼠标选择"): pcmanfm's desktop is a GTK icon view. With NO icon selected,
+# arrow keys / Home / Return do NOTHING there (measured: three Downs on a
+# cleared desktop produced a pixel-identical screenshot). The moment one
+# icon has been clicked, the arrows navigate normally. So a user on a
+# dpad-only handheld is stuck until they aim a pointer and click - unless
+# SELECT can do that click for them.
+#
+# What it does: if the active window is the pcmanfm DESKTOP (checked via
+# _NET_WM_WINDOW_TYPE, because a pcmanfm file-browsing window shares the
+# same WM_CLASS), click the first icon at (60,60) - the fixed grid origin
+# on this 640x480 layout - so the view has a selection and the d-pad works.
+# Any other focused window (terminal, rofi, browser...) already handles the
+# arrows itself, so we must NOT click there: a stray click at (60,60) would
+# land in the application.
+#
+# Invoked by rg40xxv-gp2kb on a SELECT *tap* (held <0.8s with no other key
+# pressed meanwhile - SELECT+L2/R2 style chords keep their meaning).
+# The script carries its own DISPLAY/XAUTHORITY because gp2kb is a system
+# service running as root with no X environment.
+
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-/home/anbernic/.Xauthority}"
+
+W=$(xdotool getactivewindow 2>/dev/null) || exit 0
+[ -n "$W" ] || exit 0
+
+echo "$(date +%s.%N) active=$W" >> /tmp/rg40xxv-select-nav.log
+
+TYPE=$(xprop -id "$W" _NET_WM_WINDOW_TYPE 2>/dev/null)
+case "$TYPE" in
+	*_DESKTOP*) ;;
+	*)
+		# not the desktop: arrows already work there, click nothing
+		echo "$(date +%s.%N) skip type=$TYPE" >> /tmp/rg40xxv-select-nav.log
+		exit 0 ;;
+esac
+
+# First icon of the desktop grid.  The desktop always runs at 1x (the i3
+# config forces GDK_SCALE=1 for pcmanfm), so the icon grid is the same as
+# on the 640x480 panel; only its Y origin moves with the i3 bar height
+# (24px panel / 48px HDMI).  Icon centres were measured from screenshots:
+# x=60, y=bar+33.  The old hard-coded (60,60) missed the first icon once
+# the bar grew, which is why d-pad selection needed a manual mouse click.
+bar=23
+line=$(xwininfo -root -tree 2>/dev/null | grep -m1 'i3bar for output')
+if [ -n "$line" ]; then
+	g=$(printf '%s\n' "$line" | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+' | head -n1)
+	if [ -n "$g" ]; then
+		bar=${g#*x}
+		bar=${bar%%+*}
+	fi
+fi
+case "${bar:-}" in ''|*[!0-9]*) bar=23 ;; esac
+
+xdotool mousemove 60 $((bar + 33))
+xdotool click 1
+echo "$(date +%s.%N) click 60,$((bar + 33))" >> /tmp/rg40xxv-select-nav.log
+exit 0

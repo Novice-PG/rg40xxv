@@ -1,0 +1,145 @@
+#!/usr/bin/python3
+"""Exit standalone PPSSPP with a long MENU press (A156).
+
+PPSSPP's SDL build has no window manager and no "quit" key by default, so
+without this the only way out of the emulator would be the power button.
+The H700's MENU button (BTN_MODE, 316) is not a PSP button, so holding it
+for a moment is a safe, deliberate exit gesture.  The daemon reads the
+gamepad directly (non-exclusive) while PPSSPP reads it through SDL.
+
+Set RG40XXV_PPSSPP_PAD=/dev/input/eventN to test against a fake device.
+"""
+
+import os
+import select
+import signal
+import subprocess
+import time
+
+import evdev
+from evdev import ecodes, list_devices
+
+PAD_NAME = "H700 Gamepad"
+MENU_CODE = 316
+HOLD = 1.0
+OVERRIDE = os.environ.get("RG40XXV_PPSSPP_PAD", "")
+
+
+def log(msg):
+    try:
+        with open("/tmp/rg40xxv-ppsspp-exit.log", "a") as fh:
+            fh.write("%.1f %s\n" % (time.time(), msg))
+    except OSError:
+        pass
+
+
+def find_pad():
+    if OVERRIDE:
+        try:
+            return evdev.InputDevice(OVERRIDE)
+        except OSError:
+            return None
+    for path in list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        if PAD_NAME in dev.name:
+            return dev
+    return None
+
+
+def ppsspp_pids():
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if "PPSSPPSDL" in cmd:
+            pids.append(int(pid))
+    return pids
+
+
+def close_window():
+    """Ask the SDL window to close: PPSSPP handles WM_DELETE_WINDOW as a
+    normal quit and saves ppsspp.ini (rendering multiplier etc.).  This is
+    much better than killing the process, which would lose the settings."""
+    disp = os.environ.get("DISPLAY", ":0")
+    env = dict(os.environ, DISPLAY=disp)
+    try:
+        out = subprocess.check_output(
+            ["xdotool", "search", "--onlyvisible", "--name", "PPSSPP"],
+            env=env, timeout=3).decode().split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if not out:
+        return False
+    for wid in out:
+        subprocess.call(["xdotool", "windowclose", wid], env=env, timeout=3)
+        log("close %s" % wid)
+    return True
+
+
+def stop_ppsspp():
+    """Quit PPSSPP gracefully first; only fall back to signals if it does
+    not exit.  Both the sharun stub and the bundled real binary are named
+    PPSSPPSDL."""
+    if close_window():
+        for _ in range(15):
+            time.sleep(0.2)
+            if not ppsspp_pids():
+                log("closed gracefully")
+                return
+    for pid in ppsspp_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+            log("term %s" % pid)
+        except OSError:
+            pass
+    for _ in range(10):
+        time.sleep(0.2)
+        if not ppsspp_pids():
+            return
+    for pid in ppsspp_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+            log("kill %s" % pid)
+        except OSError:
+            pass
+
+
+def main():
+    pad = find_pad()
+    if pad is None:
+        log("no gamepad")
+        return
+    log("watching %s" % pad.path)
+    down = None
+    while True:
+        try:
+            ready, _, _ = select.select([pad.fd], [], [], 0.2)
+        except (OSError, ValueError):
+            return
+        if ready:
+            try:
+                events = list(pad.read())
+            except OSError:
+                return
+            for ev in events:
+                if ev.type == ecodes.EV_KEY and ev.code == MENU_CODE:
+                    if ev.value == 1:
+                        down = time.monotonic()
+                    elif ev.value == 0:
+                        down = None
+        if down is not None and time.monotonic() - down >= HOLD:
+            log("menu held, stopping ppsspp")
+            stop_ppsspp()
+            return
+
+
+if __name__ == "__main__":
+    main()

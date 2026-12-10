@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-titlebtn - minimise / maximise / close buttons in every i3 titlebar.
+
+i3 draws a 22px titlebar (font "DejaVu Sans Mono 10") but paints no
+buttons, and on this 640x480 handheld there is no keyboard to reach
+$mod+Shift+q with.  Real-device report: "right corner has no
+maximise/minimise/close buttons, none of the windows do".
+
+So: put three 16x16 override-redirect windows on the right edge of each
+titlebar and answer their clicks with i3-msg.
+
+Design notes
+------------
+* i3's IPC ``border`` field tells us who actually has a titlebar:
+  ``normal`` = drawn, ``pixel``/``none`` = not drawn.  That excludes the
+  bar, the pcmanfm desktop (border none) and the OSK (border pixel 1)
+  without a hand-maintained class list.
+* Override-redirect windows are invisible to i3, so they neither get
+  managed nor generate i3 window events - no feedback loop.
+* Refresh is a full rebuild driven by polling get_tree every 0.3s; the
+  set is tiny (<= a handful of windows) and diffing beats bookkeeping.
+* Clicks: close = i3 kill, maximise = fullscreen toggle (button stays on
+  top so it can undo it), minimise = move scratchpad.
+"""
+
+import fcntl
+import json
+import os
+import select
+import subprocess
+import sys
+import time
+
+from Xlib import X, display
+
+BTN_BASE = 16                 # button box at 640x480; scaled for HDMI
+BTN = BTN_BASE
+GAP = 1
+TITLEBAR = 22                 # fallback titlebar height
+BORDER = 2                    # i3 default window border
+POLL = 0.3                    # get_tree poll interval
+PIDFILE = "/tmp/rg40xxv-titlebtn.pid"
+LOG = "/tmp/rg40xxv-titlebtn.log"
+
+
+def ui_scale():
+    try:
+        with open("/tmp/rg40xxv-ui-scale") as fh:
+            v = int(fh.read().strip())
+        return v if 1 <= v <= 3 else 1
+    except Exception:
+        return 1
+
+
+def metrics():
+    """Button size for the CURRENT session.
+
+    Recomputed per rebuild, not at import: this daemon outlives the X
+    session it was started in (it is reparented to init and reconnects).
+    With the size frozen at import, an HDMI session's 32px buttons stayed
+    32px after unplugging the cable and restarting the 640x480 session
+    (real-device report: buttons huge on DSI).
+    """
+    s = ui_scale()
+    btn = BTN_BASE * s
+    titlebar = TITLEBAR if s == 1 else btn + 4
+    return btn, s, titlebar
+
+BG = "#dedad0"                # low-saturation, no gradient/shadow (o)
+FG = "#2b2f36"
+
+# right edge first: [closest to edge, ..., leftmost]
+ACTIONS = ("close", "max", "min")
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as fh:
+            fh.write("%.1f %s\n" % (time.time(), msg))
+    except Exception:
+        pass
+
+
+def alloc(d, spec):
+    try:
+        return d.screen().default_colormap.alloc_named_color(spec).pixel
+    except Exception:
+        return d.screen().white_pixel
+
+
+def i3_cmd(args):
+    try:
+        subprocess.run(["i3-msg"] + args, capture_output=True, timeout=4)
+    except Exception as e:
+        log("i3_cmd fail %s: %s" % (args, e))
+
+
+def get_tree():
+    out = subprocess.run(["i3-msg", "-t", "get_tree"],
+                         capture_output=True, text=True, timeout=4)
+    return json.loads(out.stdout)
+
+
+def visible_workspaces():
+    """Names of the workspaces currently shown on an output.
+
+    i3 does not set ``focused`` on the workspace node in ``get_tree``
+    (measured on 4.24: every workspace reported focused=False, only the
+    window did), so the tree alone cannot tell which workspace is on
+    screen.  ``get_workspaces`` does, and it is one cheap IPC call per
+    rebuild (0.3s poll, only on layout changes).
+    """
+    out = subprocess.run(["i3-msg", "-t", "get_workspaces"],
+                         capture_output=True, text=True, timeout=4).stdout
+    try:
+        return {w.get("name") for w in json.loads(out) if w.get("visible")}
+    except Exception:
+        return set()
+
+
+def iter_titled(n, acc, ws_ok=()):
+    """Collect every container i3 actually paints a titlebar for.
+
+    * ``border == "normal"`` - ``pixel``/``none`` have no titlebar at all
+      (OSK, pcmanfm desktop), so no class list is needed;
+    * ``type != "dockarea"`` - the bar lives in the top/bottom dockarea and
+      reports ``border=normal`` plus a window_type that is *not* "dock",
+      which left three orphan buttons on the status bar (real-device bug,
+      caught by screenshot);
+    * the ``__i3_scratch`` workspace holds minimised windows that are
+      **not on screen** - giving them buttons left two orphan buttons
+      floating on the desktop (real-device bug, verified by screenshot);
+    * only the workspace(s) currently *visible* are decorated.  Windows
+      on another workspace used to keep their buttons: switching away
+      left three orphan buttons floating on top of the new workspace, and
+      because raise_live() stacked them globally they covered the
+      START-hold window list too (real-device report).  ``get_tree``
+      reports focused=False on 4.24, so main() passes the names from
+      ``get_workspaces``;
+    * ``window_rect.y`` is the distance from the container top to the
+      client area, i.e. exactly the titlebar height, so we never hardcode
+      the font's 22px.
+    """
+    if n.get("type") == "dockarea":
+        return acc
+    if n.get("type") == "workspace":
+        if n.get("name") == "__i3_scratch" or n.get("name") not in ws_ok:
+            return acc
+    wp = n.get("window_properties") or {}
+    # The pcmanfm desktop window is a *normal* window to i3 (it reports
+    # window_type "unknown", border "normal") and its title is exactly
+    # "pcmanfm".  Drawing buttons on it gave the desktop a huge unreachable
+    # close box (real-device report on DSI, after the i3 rule that strips
+    # its border was accidentally removed).  Never decorate it.
+    if (wp.get("class") or "").lower() == "pcmanfm" and (n.get("name") or "") == "pcmanfm":
+        return acc
+    if (n.get("window") and n.get("border") == "normal"
+            and n.get("window_type") not in ("dock", "desktop")):
+        r = n.get("rect") or {}
+        wr = n.get("window_rect") or {}
+        if r.get("width") and r.get("height"):
+            deco = wr.get("y") or TITLEBAR
+            acc.append({
+                "xid": n["window"],
+                "x": r["x"], "y": r["y"],
+                "w": r["width"], "h": r["height"],
+                "deco": deco,
+                "full": bool(n.get("fullscreen_mode")),
+            })
+    for c in n.get("nodes") or []:
+        iter_titled(c, acc, ws_ok)
+    for c in n.get("floating_nodes") or []:
+        iter_titled(c, acc, ws_ok)
+    return acc
+
+
+def signature(wins):
+    # geometry only: a title change must not thrash the buttons
+    return tuple((w["xid"], w["x"], w["y"], w["w"], w["h"]) for w in wins)
+
+
+def draw(d, win, fg, act):
+    """poly_line, not draw_lines - python3-xlib names it after the request.
+
+    (A131) The GC is freed in `finally`: an X11 GC is a screen resource that
+    is NOT destroyed together with the drawable it was created for, so the
+    old one-GC-per-draw code leaked a GC on every rebuild (0.3s poll whenever
+    a window moves/resizes) and on every Expose.  Rebuilds destroy the button
+    windows, but the GCs lived until the X connection died, slowly growing
+    the X server's resource table in a session that is meant to run all day.
+    """
+    gc = None
+    try:
+        win.clear_area(0, 0, BTN, BTN)
+        gc = win.create_gc(foreground=fg, line_width=max(2, BTN // 8))
+        a = max(1, BTN // 4)                    # 4px at 16px
+        b = max(a + 1, BTN * 11 // 16)          # 11px at 16px
+        c = max(b + 1, BTN * 12 // 16)          # 12px at 16px
+        if act == "min":                       # _
+            win.poly_line(gc, X.CoordModeOrigin, [(a, b), (c, b)])
+        elif act == "max":                     # square
+            win.poly_line(gc, X.CoordModeOrigin,
+                          [(a, a), (b, a), (b, b), (a, b), (a, a)])
+        else:                                  # X
+            win.poly_line(gc, X.CoordModeOrigin, [(a, a), (b, b)])
+            win.poly_line(gc, X.CoordModeOrigin, [(b, a), (a, b)])
+        d.sync()
+    except Exception as e:
+        log("draw fail %s: %s" % (act, e))
+    finally:
+        if gc is not None:
+            try:
+                gc.free()
+            except Exception as e:
+                log("gc free fail %s: %s" % (act, e))
+
+
+def build(d, wins, bg, fg, btn_map):
+    global BTN, GAP, TITLEBAR
+    btn, s, tb = metrics()
+    BTN, GAP, TITLEBAR = btn, s, tb
+    root = d.screen().root
+    # i3 frames are direct root children and the client sits one level
+    # below.  Remember each button's frame so raise_live() can stack the
+    # button just above *its own* frame instead of on top of the world
+    # (which hid the START-hold window list behind three stray buttons).
+    frames = {}
+    try:
+        for k in root.query_tree().children:
+            try:
+                for sub in k.query_tree().children:
+                    frames[sub.id] = k
+            except Exception:
+                pass
+    except Exception:
+        pass
+    made = []
+    for w in wins:
+        deco = w.get("deco") or TITLEBAR
+        if w["full"]:
+            # fullscreen hides the titlebar; keep the buttons anyway so
+            # the maximise toggle stays reachable (16px in the corner)
+            by = w["y"] + 3
+        else:
+            # deco = window_rect.y = real titlebar height for our font
+            by = w["y"] + max(0, (deco - BTN) // 2)
+        right = w["x"] + w["w"] - BORDER
+        for i, act in enumerate(ACTIONS):
+            bx = right - BTN - i * (BTN + GAP)
+            try:
+                win = root.create_window(
+                    bx, by, BTN, BTN, 0,
+                    X.CopyFromParent, X.InputOutput, X.CopyFromParent,
+                    background_pixel=bg,
+                    override_redirect=True,
+                    event_mask=X.ButtonPressMask | X.ExposureMask,
+                )
+                btn_map[win.id] = (w["xid"], act)
+                # map BEFORE draw: an unmapped window's content is undefined
+                # (the server discards it), so drawing here was a no-op and
+                # everything relied on the Expose that follows mapping.
+                win.map()
+                draw(d, win, fg, act)
+                frame = frames.get(w["xid"])
+                win._rg_frame = frame
+                if frame is not None:
+                    try:
+                        win.configure(stack_mode=X.Above, sibling=frame)
+                    except Exception:
+                        pass
+                made.append(win)
+            except Exception as e:
+                log("create fail %s: %s" % (act, e))
+    try:
+        d.sync()
+    except Exception:
+        pass
+    return made
+
+
+def destroy(d, wins):
+    for w in wins:
+        try:
+            w.destroy()
+        except Exception:
+            pass
+    try:
+        d.flush()
+    except Exception:
+        pass
+
+
+def raise_live(d, wins):
+    """Keep each button directly above its own i3 frame, never above the
+    rest of the world.
+
+    Raising every button to the top (the old behaviour) looked right only
+    while its frame was also on top.  When something else takes the top -
+    rofi/winlist from a START hold, the OSK, dmenu - the buttons stayed
+    above it and covered the popup (real-device report: "长按 start 时还
+    显示在最顶层").  Stacking relative to the frame also means a button
+    disappears together with its window when another workspace/frame is
+    raised over it."""
+    if not wins:
+        return
+    for w in wins:
+        try:
+            frame = getattr(w, "_rg_frame", None)
+            if frame is not None:
+                w.configure(stack_mode=X.Above, sibling=frame)
+            else:
+                w.configure(stack_mode=X.Above)
+        except Exception:
+            pass
+    try:
+        d.flush()
+    except Exception:
+        pass
+
+
+def do_action(act, xid):
+    if act == "close":
+        args = ["[id=%d] kill" % xid]
+    elif act == "max":
+        args = ["[id=%d] fullscreen toggle" % xid]
+    else:
+        args = ["[id=%d] move scratchpad" % xid]
+    log("click %s on 0x%x" % (act, xid))
+    i3_cmd(args)
+
+
+def handle_x(d, btn_map, fg):
+    """Drain queued X events.  Returns True if a click fired an action, so
+    the caller can re-poll i3 immediately instead of waiting for the next
+    timer tick (the closed window's buttons then disappear at once)."""
+    fired = False
+    while d.pending_events():
+        try:
+            ev = d.next_event()
+        except Exception as e:
+            log("event fail: %s" % e)
+            return fired
+        if ev.type == X.ButtonPress:
+            info = btn_map.get(ev.window.id)
+            if info:
+                do_action(info[1], info[0])
+                fired = True
+        elif ev.type == X.Expose:
+            info = btn_map.get(ev.window.id)
+            if info:
+                draw(d, ev.window, fg, info[1])
+    return fired
+
+
+LOCK_FD = None                    # kept open: flock dies with the fd
+
+
+def main():
+    global LOCK_FD
+    try:
+        LOCK_FD = os.open(PIDFILE, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                      # another instance owns the buttons
+    # NB: do not close LOCK_FD - flock is released when the descriptor is,
+    # which silently disabled the singleton on every i3 restart.
+    # Truncate first: the fd is reused after a restart without O_TRUNC.
+    os.ftruncate(LOCK_FD, 0)
+    os.lseek(LOCK_FD, 0, os.SEEK_SET)
+    os.write(LOCK_FD, str(os.getpid()).encode())
+
+    # Do not inherit the IPC socket of the i3 that spawned us: this daemon
+    # survives an X/getty restart (it is reparented to init), but I3SOCK then
+    # still points at the OLD i3's socket.  i3-msg prefers the variable over
+    # the live root-window atom, so every get_tree call returned empty and
+    # the buttons silently disappeared after the first session restart
+    # (real-device report: "关闭按钮最小化等等好像不见了").  With it unset,
+    # i3-msg discovers the current socket through X.
+    os.environ.pop("I3SOCK", None)
+
+    d = None
+    bg = fg = None
+    btn_map = {}                      # button xid -> (target xid, action)
+    live = []                         # button windows currently mapped
+    last = None
+    next_poll = 0.0
+    log("start")
+
+    while True:
+        try:
+            if d is None:
+                d = display.Display()
+                bg, fg = alloc(d, BG), alloc(d, FG)
+                log("connected to X")
+                next_poll = 0.0
+            else:
+                d.get_input_focus()   # probe: X may have restarted
+            if time.monotonic() >= next_poll:
+                tree = get_tree()
+                wins = iter_titled(tree, [], visible_workspaces())
+                sig = signature(wins)
+                if sig != last:
+                    destroy(d, live)
+                    btn_map.clear()
+                    live = build(d, wins, bg, fg, btn_map)
+                    last = sig
+                    log("rebuild %d windows -> %d buttons"
+                        % (len(wins), len(live)))
+                # every poll, not only when idle: a layout change maps a new
+                # i3 frame on top *after* the rebuild above, and while windows
+                # keep churning the sig changes each round so an else-branch
+                # would never run (3/15 buried).
+                raise_live(d, live)
+                next_poll = time.monotonic() + POLL
+
+            # Wait for X input OR the next tree poll, whichever comes first.
+            # The old fixed time.sleep(0.3) meant a click sat unread for up
+            # to 300ms - felt laggy on the title buttons.
+            timeout = max(0.0, next_poll - time.monotonic())
+            try:
+                select.select([d.fileno()], [], [], timeout)
+            except (OSError, ValueError):
+                time.sleep(min(timeout, 0.1))
+            if handle_x(d, btn_map, fg):
+                next_poll = 0.0   # action changed the tree: rebuild at once
+        except Exception as e:
+            log("loop fail: %s (reconnect)" % e)
+            try:
+                destroy(d, live)
+            except Exception:
+                pass
+            try:
+                if d is not None:
+                    d.close()
+            except Exception:
+                pass
+            d = None
+            bg = fg = None
+            btn_map.clear()
+            live = []
+            last = None
+            # If the X server itself is gone this is a session restart
+            # (getty/HDMI scale change), not an i3 reload.  Exit so the new
+            # session's i3 exec starts a fresh process running the current
+            # file at the current UI scale.  Reconnecting forever let an
+            # old in-memory copy survive across sessions and hold the
+            # singleton lock, so `exec` in the new session could never
+            # replace it (led to stale 32px buttons on the 640x480 panel).
+            try:
+                probe = display.Display()
+                probe.close()
+            except Exception:
+                log("X server is gone: exiting for the next session")
+                return 0
+            time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

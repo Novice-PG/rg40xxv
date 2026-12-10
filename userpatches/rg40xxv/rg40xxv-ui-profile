@@ -1,0 +1,85 @@
+#!/bin/sh
+# rg40xxv-ui-profile - write every UI setting that must follow the current
+# screen size.  Called at session start after rg40xxv-hdmi has selected the
+# output, and again by the HDMI hotplug path before the session is restarted.
+#
+# The runtime half of the scale lives in the environment (.xinitrc exports
+# GDK_SCALE/QT_SCALE_FACTOR from rg40xxv-ui-scale).  This script handles the
+# files that are read before an environment exists or that hard-code pixels:
+#   * i3 font (window titles + the bar grow with the font)
+#   * pcmanfm desktop icon/label size
+#   * Firefox CSS pixel ratio
+#   * /tmp/rg40xxv-ui-scale, read by rg40xxv-xterm / rg40xxv-dmenu
+# The pcmanfm DESKTOP window placement (the bar overlap) is done later by
+# rg40xxv-desktop-layout, because i3 ignores _NET_WM_WINDOW_TYPE_DESKTOP
+# windows and its for_window rule can never move it.
+set -u
+[ -n "${DISPLAY:-}" ] || exit 0
+
+scale=$(/usr/local/bin/rg40xxv-ui-scale 2>/dev/null || echo 1)
+case "$scale" in 1|2) ;; *) scale=1 ;; esac
+printf '%s\n' "$scale" > /tmp/rg40xxv-ui-scale 2>/dev/null || true
+
+# Pointer travel must cover the same *physical* distance on both outputs.
+# gp2kb multiplies its 640px-tuned stick speed by this (1920/640 = 3).
+geom=$(xdotool getdisplaygeometry 2>/dev/null) || geom=
+pwidth=${geom%% *}
+case "${pwidth:-}" in ''|*[!0-9]*) pwidth=640 ;; esac
+pmult=$((pwidth / 640))
+[ "$pmult" -lt 1 ] && pmult=1
+[ "$pmult" -gt 4 ] && pmult=4
+printf '%s\n' "$pmult" > /tmp/rg40xxv-pointer-scale 2>/dev/null || true
+
+# --- i3: font ------------------------------------------------
+# 10pt is the 640x480 size; the bar height follows the font automatically,
+# so no explicit bar height is needed (and a second bar block would create a
+# second bar, not merge - measured).
+cfg="$HOME/.config/i3/config"
+if [ -f "$cfg" ]; then
+	sed -i \
+		"s|^\([[:space:]]*\)font pango:DejaVu Sans Mono .*|\1font pango:DejaVu Sans Mono $((10 * scale))|" \
+		"$cfg"
+	# i3bar's own height must be explicit.  With only a global font the bar
+	# grew to font*1.9 but the status text was rendered TALLER than that
+	# (20pt text needed ~44px, the bar was 38px), so the bottom of every
+	# glyph was cut off at 1080p - measured on hardware.  48px (24*2) fits
+	# the 20pt line with margin; 24px keeps the 640x480 panel unchanged.
+	if grep -qE '^[[:space:]]*height[[:space:]]+[0-9]+' "$cfg"; then
+		sed -i \
+			"s|^\([[:space:]]*\)height[[:space:]][0-9]*|\1height $((24 * scale))|" \
+			"$cfg"
+	fi
+fi
+
+# --- pcmanfm desktop: normal-size icons, readable labels -------------
+# The desktop runs at GDK_SCALE=1 (see the i3 config) so pcmanfm's fixed
+# 48px icon grid stays 48px at 1080p.  The label size is constrained by the
+# grid: pcmanfm lays the icons out in 9 rows (column-major) and the 9th row
+# must still fit under the 48px bar.  Measured row pitch: 12pt = 114px,
+# 13pt = 118px, 14pt = 122px.  At 14pt the 9th row's label lands at
+# y=1090 and is cut off by the screen bottom (user report: "最下面一行的
+# 图标显示不全"); 13pt puts it at 1059..1075 and it fits.  Do not set
+# big/small icon size here - this pcmanfm build ignores both for the desktop.
+conf="$HOME/.config/pcmanfm/default/desktop-items-0.conf"
+if [ -f "$conf" ]; then
+	sed -i '/^big_icon_size=/d; /^small_icon_size=/d' "$conf"
+	dfont=$((12 + (scale - 1)))
+	if grep -q '^desktop_font=' "$conf"; then
+		sed -i "s|^desktop_font=.*|desktop_font=Sans $dfont|" "$conf"
+	else
+		printf 'desktop_font=Sans %s\n' "$dfont" >>"$conf"
+	fi
+fi
+
+# --- Firefox: CSS pixel ratio -----------------------------------------
+# user.js wins over the automatic DPR probe (measured earlier).  On the
+# panel this stays 1.0; on HDMI 2.0 makes pages and chrome usable from TV
+# distance, the same physical size as the 640x480 design.
+for js in "$HOME"/.mozilla/firefox/*/user.js; do
+	[ -f "$js" ] || continue
+	sed -i \
+		"s|^user_pref(\"layout.css.devPixelsPerPx\".*|user_pref(\"layout.css.devPixelsPerPx\", \"$scale.0\");|" \
+		"$js"
+done
+
+exit 0

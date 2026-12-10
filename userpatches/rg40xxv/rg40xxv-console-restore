@@ -1,0 +1,84 @@
+#!/usr/bin/python3
+"""Force fbcon to repaint a text VT after a KMS/DRM fullscreen app.
+
+Xorg and RetroArch take DRM master and program the panel themselves.  When
+they exit, the kernel drops master but fbcon is not asked to repaint, so the
+boot menu keeps running invisibly behind the last frame the app left on the
+panel ("stuck, does not return to the menu").
+
+Putting the console back in text mode and bouncing through a free VT makes
+fbcon redraw its text buffer.  Needs root (VT ioctls), so the menu calls it
+through sudo.
+
+Usage: rg40xxv-console-restore [tty-number]
+"""
+
+import fcntl
+import os
+import struct
+import sys
+import time
+
+VT_OPENQRY    = 0x5600
+VT_ACTIVATE   = 0x5606
+VT_WAITACTIVE = 0x5607
+KDSETMODE     = 0x4B3A
+KD_TEXT       = 0
+
+
+def main():
+    tty = 1
+    if len(sys.argv) > 1:
+        try:
+            tty = int(sys.argv[1])
+        except ValueError:
+            tty = 1
+    if tty < 1:
+        tty = 1
+
+    try:
+        fd = os.open("/dev/tty%d" % tty, os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return 1
+
+    try:
+        # Xorg leaves the VT in KD_GRAPHICS when it fails to restore; put it
+        # back even if fbcon is still the active console.
+        try:
+            fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
+        except OSError:
+            pass
+
+        # Find a free VT to bounce through.  VT_OPENQRY returns an int.
+        away = 0
+        try:
+            away = struct.unpack("i",
+                                 fcntl.ioctl(fd, VT_OPENQRY, struct.pack("i", 0)))[0]
+        except OSError:
+            away = 0
+        if away <= 0 or away == tty:
+            away = 2 if tty != 2 else 3
+
+        for target in (away, tty):
+            try:
+                fcntl.ioctl(fd, VT_ACTIVATE, target)
+                fcntl.ioctl(fd, VT_WAITACTIVE, target)
+            except OSError:
+                pass
+            time.sleep(0.12)
+
+        try:
+            fcntl.ioctl(fd, KDSETMODE, KD_TEXT)
+        except OSError:
+            pass
+        try:
+            os.write(fd, b"\x1b[2J\x1b[H")
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

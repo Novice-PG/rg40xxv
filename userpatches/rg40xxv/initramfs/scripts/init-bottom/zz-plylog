@@ -1,0 +1,41 @@
+#!/bin/sh
+# rg40xxv: dump initramfs Plymouth/backlight state INTO /run so it survives
+# switch_root (init moves /run into the real root after init-bottom).
+# 2026-10-06 v2: rootfs is still read-only here (remount-rw happens in
+# systemd-remount-fs) -> v1 writes to ${rootmnt}/var/log silently failed.
+
+PREREQ="udev"
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "$1" in
+	prereqs)
+		prereqs
+		exit 0
+		;;
+esac
+
+F=/run/zz-plylog.out
+{
+	echo "=== init-bottom state: $(date 2>/dev/null || echo nodate)"
+	echo "rootmnt=$rootmnt ro/rw: $(grep ' / ' /proc/mounts)"
+	echo "brightness: $(cat /sys/class/backlight/*/brightness 2>/dev/null)"
+	echo "backlight dir: $(ls /sys/class/backlight/ 2>&1)"
+	echo "proc/fb: $(cat /proc/fb 2>&1)"
+	echo "dev/dri: $(ls /dev/dri/ 2>&1)"
+	echo "plymouth pid: $(cat /run/plymouth/pid 2>/dev/null)"
+	echo "plymouth ping: $(plymouth --ping 2>&1; echo rc=$?)"
+	echo "run/plymouth: $(ls -la /run/plymouth/ 2>&1)"
+	echo "--- init-top backlight log ---"
+	cat /run/initrd-bl.log 2>&1
+	echo "--- plymouthd stderr log ---"
+	cat /run/initrd-ply-err.log 2>&1
+} > "$F" 2>&1
+
+# debug log from initrd plymouthd stays in /run anyway; note its size
+echo "initrd-ply.log bytes: $(wc -c < /run/initrd-ply.log 2>/dev/null)" >> "$F"
+
+exit 0

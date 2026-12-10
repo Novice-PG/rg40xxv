@@ -1,0 +1,1534 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""RG40XX V self-drawn on-screen keyboard (replaces xvkbd).
+
+Why self-drawn instead of xvkbd - the UI spec demands things xvkbd does not
+expose at all: two key groups with different backgrounds, grid separators, a
+selected state with a heavier border and lifted background while the label
+stays unchanged, and label font sizes that shrink per label with a floor.
+
+Structure - this part must stay byte-compatible with what
+/usr/local/bin/rg40xxv-osk-nav parses out of `xwininfo -root -tree`:
+
+    top window, WM_NAME "xvkbd - Virtual Keyboard"
+      +- one child per key row: width 600..650, height <= 45, has children
+           +- one child per key: nav reads its centre and warps the pointer
+
+Verified on hardware: nav.read_grid() recovers exactly the rows/columns from
+this hierarchy, so nav itself needs no change.
+
+Division of labour (unchanged, all baked into the image):
+  * rg40xxv-osk-nav  - discrete d-pad stepping, warps the pointer to a key
+  * rg40xxv-gp2kb    - while /tmp/rg40xxv-osk exists the printed A becomes a
+                       uinput left click, which lands on the key under the
+                       pointer - that is the ButtonPress handled here
+  * this program     - drawing, key semantics, XTEST injection
+
+Typing: focus is re-asserted on the -window target first, then XTEST is used
+(same reason xvkbd needs -window: i3's click-to-focus would otherwise hand
+focus to the keyboard and characters would be typed into it).
+
+The window is override-redirect: i3 must not tile, border or focus it; its
+own geometry puts it exactly on the lower half of the 640x480 panel.
+
+Lifecycle (spec (l) "OSK 弹出卡顿" - popup must be instant) - the process
+is RESIDENT from session start (.xinitrc runs it with --resident):
+  * closed state = the top window is moved BELOW the panel (y=HIDDEN_Y,
+    fully off-screen).  A move never generates Expose (X spec: contents
+    move with the window) and the window stays viewable, so X keeps its
+    drawn pixmap - reopening is ONE ConfigureWindow round trip (~2ms) with
+    the keys already on it, versus the old cold start of python + PIL +
+    fonts + ~90 windows + full draw measured at 659ms (P7).
+  * rg40xxv-kbd-toggle talks to it through a FIFO (/tmp/rg40xxv-osk.ctl),
+    commands "show [window-id]" / "hide" / "quit".  Written with a
+    200ms-guarded open by the toggle: a blocked write means no reader =
+    dead or legacy keyboard, which the toggle then kills and respawns.
+  * FLAG (/tmp/rg40xxv-osk) keeps its old meaning (gp2kb/d-nav mode) and
+    stays the toggle's to create/remove, after the frame shrink it
+    already waited for - that ordering is what guarantees nav parses the
+    grid at its final y=POS_Y, never at the parked y.
+"""
+
+import json
+import fcntl
+import os
+import re
+import select
+import stat
+import subprocess
+import sys
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+from Xlib import X, display, protocol
+
+# ---------------------------------------------------------------- geometry
+# The keyboard is laid out in a 640x200 box on the 640x480 handheld panel.  On
+# HDMI the root window is a real 1920x1080 desktop, so keeping 200px keys would
+# make the keyboard a tiny strip in one corner ("不能使用的键盘").  The board
+# therefore grows with the screen: width always spans the whole root window,
+# height/fonts/rows scale in whole steps (2x at 1080p).  All values below are
+# module globals because layout()/render_key() read them, exactly like before;
+# set_ui_scale() is called once at start-up, before any window is built.
+W = 640              # board width = root width (full screen, no side gaps)
+H = 200              # keyboard height (200 * UI_SCALE)
+CAND_H = 24          # lookup/candidate row above the first key row (spec 11)
+GAP = 1              # uniform gap between every key (spec 2.)
+ROW_H = 28           # 6 rows + 5 gaps fit exactly in H (200 * UI_SCALE)
+MIN_FONT = 11        # never shrink below this - readable on 4" (spec 9.)
+SUB_FONT_MIN = 10    # corner sub-symbol floor - still readable on 4"
+UI_SCALE = 1
+
+
+def set_ui_scale(scale, screen_w):
+    """Scale the board to the real root window.
+
+    On the 640x480 panel this is a no-op (scale=1, width=640).  On a 1080p
+    HDMI desktop it widens the board to the full 1920px and doubles the key
+    height/fonts, so the same keyboard is usable from TV distance.  Width is
+    not 640*scale on purpose: 1920/640 = 3 would stretch keys horizontally,
+    but a full-width board is what removes the "keyboard only covers half the
+    screen" look, and the key distribution just gets more generous.
+    """
+    global W, H, CAND_H, GAP, ROW_H, MIN_FONT, SUB_FONT_MIN, UI_SCALE
+    UI_SCALE = max(1, int(scale))
+    W = max(640 * UI_SCALE, int(screen_w))
+    H = 200 * UI_SCALE
+    CAND_H = 24 * UI_SCALE
+    GAP = 1 * UI_SCALE
+    ROW_H = 28 * UI_SCALE
+    MIN_FONT = 11 * UI_SCALE
+    SUB_FONT_MIN = 10 * UI_SCALE
+
+
+SHIFT_TAP_S = 0.40   # second Shift tap inside this window = caps-style lock
+
+LOG = "/tmp/rg40xxv-osk.log"
+CTL = "/tmp/rg40xxv-osk.ctl"    # FIFO: rg40xxv-kbd-toggle sends show/hide
+LOCK = "/tmp/rg40xxv-osk.lock"  # single instance (pid), resident model
+# (A75) Picker popups grab the keyboard but never take the X input focus, so
+# the window the OSK should type into is not `focused_wid()` - it is the grab
+# owner.  Probe for these WM_CLASS names on every show.
+POPUP_CLASSES = ("dmenu", "rofi")
+BUS_FILE = "/tmp/fcitx-bus"     # dbus-launch output, written by .xinitrc
+IME_STATE = "/dev/shm/rg40xxv-ime.json"  # candidate row, written by
+# rg40xxv-osk-ime (the fcitx5 kimpanel panel helper) on every update
+
+# ---------------------------------------------------------------- palette
+# Day/night palettes (spec: "白天亮色桌面主题", switchable - the switcher
+# is /usr/local/bin/rg40xxv-theme which writes the name into THEME_FILE;
+# xinitrc applies "auto" by clock before i3 starts, so this process only
+# ever has to read the name once at launch). Layout, labels, groups and
+# geometry are theme-independent: only the colours below change.
+#
+# night  = the original dark look, values byte-identical to what shipped
+#          before the theme returned (zero regression).
+# day    = warm light neutrals, low saturation, no gradient/shadow
+#          (spec 4.); keys cream, control group one step deeper (spec 5.
+#          - the ONLY group difference); selected = bold dark border +
+#          background one shade darker, label untouched (spec 3.); the
+#          y=0 separator is the thin grey line dividing terminal area and
+#          keyboard area (spec 1.).
+THEME_FILE = "/home/anbernic/.config/rg40xxv/theme"
+
+THEMES = {
+    "night": {
+        "bg": (24, 26, 32),
+        "cand_bg": (20, 22, 27),
+        "sep": (58, 68, 82),
+        "key_letter": (30, 37, 47),
+        "key_ctrl": (42, 34, 52),
+        "key_edge": (58, 68, 82),
+        "fg": (235, 240, 245),
+        "hilite": (137, 180, 250),
+        "hilite_bg": (40, 49, 63),
+        "fg_sub": (150, 158, 170),
+    },
+    "day": {
+        "bg": (233, 230, 222),          # keyboard background, warm light
+        "cand_bg": (222, 218, 208),     # candidate row, one step deeper
+        "sep": (168, 164, 154),         # thin grey divider lines
+        "key_letter": (250, 248, 243),  # light cream letters/digits
+        "key_ctrl": (240, 236, 227),    # control group: only a shade deeper
+        "key_edge": (205, 200, 190),    # unselected outline, light grey
+        "fg": (55, 58, 64),             # deep grey ink, centred
+        "hilite": (40, 43, 50),         # selected: bold dark border
+        "hilite_bg": (230, 226, 216),   # selected: bg one shade darker
+        "fg_sub": (135, 132, 125),      # dim corner sub-symbol
+    },
+}
+
+
+def _read_theme():
+    try:
+        with open(THEME_FILE) as _fh:
+            name = _fh.read().strip()
+    except (IOError, OSError):
+        # No switcher ran yet (should not happen - xinitrc applies "auto"
+        # before i3): daytime light is the requested default.
+        name = "day"
+    return THEMES.get(name, THEMES["day"])
+
+
+def _theme_name():
+    """Current theme name straight from the switcher's state file.
+
+    rg40xxv-theme rewrites the file only on a real flip (auto compares
+    against its own state first), so comparing the NAME never spuriously
+    triggers a repaint - unlike trusting write frequency."""
+    try:
+        with open(THEME_FILE) as _fh:
+            return _fh.read().strip()
+    except (IOError, OSError):
+        return "day"
+
+
+_th = _read_theme()
+BG = _th["bg"]                  # keyboard background
+CAND_BG = _th["cand_bg"]        # candidate row background
+SEP = _th["sep"]                # 1px separator lines (spec 1. and 6.)
+KEY_LETTER = _th["key_letter"]  # letters/digits group (spec 5.)
+KEY_CTRL = _th["key_ctrl"]      # Ctrl/Alt/Win/Caps/Esc/arrows group (spec 5.)
+KEY_EDGE = _th["key_edge"]      # unselected key outline (spec 6.)
+FG = _th["fg"]                  # label, identical in both key states (spec 3.)
+HILITE = _th["hilite"]          # selected border (spec 3.)
+HILITE_BG = _th["hilite_bg"]    # selected background (spec 3.)
+FG_SUB = _th["fg_sub"]          # dim corner sub-symbol (shifted character)
+
+L, C = 0, 1                  # key groups: letters vs control
+
+# ---------------------------------------------------------- key definition
+# (label, keysym, span, group); keysym "SHIFT"/"IME" are our own actions.
+# Both pages are structurally identical: same rows, spans and groups - only
+# the labels/keysyms differ (spec 7.).
+
+# X keysym names for the symbol keys (label -> keysym); plain letters and
+# digits use the label itself.
+SYM = {
+    "`": "grave", "~": "asciitilde", "!": "exclam", "@": "at",
+    "#": "numbersign", "$": "dollar", "%": "percent", "^": "asciicircum",
+    "&": "ampersand", "*": "asterisk", "(": "parenleft", ")": "parenright",
+    "_": "underscore", "+": "plus", "-": "minus", "=": "equal",
+    "[": "bracketleft", "]": "bracketright", "\\": "backslash",
+    ";": "semicolon", "'": "apostrophe", ",": "comma", ".": "period",
+    "/": "slash", ":": "colon", '"': "quotedbl", "<": "less",
+    ">": "greater", "?": "question", "{": "braceleft", "}": "braceright",
+    "|": "bar", "←": "Left", "→": "Right", "↑": "Up", "↓": "Down",
+}
+
+CTRL_ROW_0 = [
+    ("Esc", "Escape", 1, C),
+    ("F1", "F1", 1, C), ("F2", "F2", 1, C), ("F3", "F3", 1, C),
+    ("F4", "F4", 1, C), ("F5", "F5", 1, C), ("F6", "F6", 1, C),
+    ("F7", "F7", 1, C), ("F8", "F8", 1, C), ("F9", "F9", 1, C),
+    ("F10", "F10", 1, C), ("F11", "F11", 1, C), ("F12", "F12", 1, C),
+    ("Del", "Delete", 1, C),
+]
+
+CTRL_ROW_5 = [
+    ("Ctrl", "Control_L", 1, C),
+    ("Alt", "Alt_L", 1, C),
+    ("Win", "Super_L", 1, C),
+    ("中/英", "IME", 1.5, C),
+    ("Space", "space", 4.5, C),
+    ("Alt", "Alt_R", 1, C),
+    ("Ctrl", "Control_R", 1, C),
+    ("←", "Left", 1, C), ("→", "Right", 1, C),
+    ("↑", "Up", 1, C), ("↓", "Down", 1, C),
+]
+
+PAGE0 = [
+    CTRL_ROW_0,
+    [("`", None, 1, L), ("1", None, 1, L), ("2", None, 1, L),
+     ("3", None, 1, L), ("4", None, 1, L), ("5", None, 1, L),
+     ("6", None, 1, L), ("7", None, 1, L), ("8", None, 1, L),
+     ("9", None, 1, L), ("0", None, 1, L), ("-", None, 1, L),
+     ("=", None, 1, L), ("Backspace", "BackSpace", 2, C)],
+    [("Tab", "Tab", 2, C),
+     ("q", None, 1, L), ("w", None, 1, L), ("e", None, 1, L),
+     ("r", None, 1, L), ("t", None, 1, L), ("y", None, 1, L),
+     ("u", None, 1, L), ("i", None, 1, L), ("o", None, 1, L),
+     ("p", None, 1, L), ("[", None, 1, L), ("]", None, 1, L),
+     ("\\", None, 1, L)],
+    [("Caps", "Caps_Lock", 1.5, C),
+     ("a", None, 1, L), ("s", None, 1, L), ("d", None, 1, L),
+     ("f", None, 1, L), ("g", None, 1, L), ("h", None, 1, L),
+     ("j", None, 1, L), ("k", None, 1, L), ("l", None, 1, L),
+     (";", None, 1, L), ("'", None, 1, L),
+     ("Enter", "Return", 2.5, C)],
+    [("Shift", "SHIFT", 2, C),
+     ("z", None, 1, L), ("x", None, 1, L), ("c", None, 1, L),
+     ("v", None, 1, L), ("b", None, 1, L), ("n", None, 1, L),
+     ("m", None, 1, L), (",", None, 1, L), (".", None, 1, L),
+     ("/", None, 1, L),
+     ("Shift", "SHIFT", 2, C)],
+    CTRL_ROW_5,
+]
+
+PAGE1 = [
+    CTRL_ROW_0,
+    [("~", None, 1, L), ("!", None, 1, L), ("@", None, 1, L),
+     ("#", None, 1, L), ("$", None, 1, L), ("%", None, 1, L),
+     ("^", None, 1, L), ("&", None, 1, L), ("*", None, 1, L),
+     ("(", None, 1, L), (")", None, 1, L), ("_", None, 1, L),
+     ("+", None, 1, L), ("Backspace", "BackSpace", 2, C)],
+    [("Tab", "Tab", 2, C),
+     ("Q", None, 1, L), ("W", None, 1, L), ("E", None, 1, L),
+     ("R", None, 1, L), ("T", None, 1, L), ("Y", None, 1, L),
+     ("U", None, 1, L), ("I", None, 1, L), ("O", None, 1, L),
+     ("P", None, 1, L), ("{", None, 1, L), ("}", None, 1, L),
+     ("|", None, 1, L)],
+    [("Caps", "Caps_Lock", 1.5, C),
+     ("A", None, 1, L), ("S", None, 1, L), ("D", None, 1, L),
+     ("F", None, 1, L), ("G", None, 1, L), ("H", None, 1, L),
+     ("J", None, 1, L), ("K", None, 1, L), ("L", None, 1, L),
+     (":", None, 1, L), ('"', None, 1, L),
+     ("Enter", "Return", 2.5, C)],
+    [("Shift", "SHIFT", 2, C),
+     ("Z", None, 1, L), ("X", None, 1, L), ("C", None, 1, L),
+     ("V", None, 1, L), ("B", None, 1, L), ("N", None, 1, L),
+     ("M", None, 1, L), ("<", None, 1, L), (">", None, 1, L),
+     ("?", None, 1, L),
+     ("Shift", "SHIFT", 2, C)],
+    CTRL_ROW_5,
+]
+
+# sticky modifiers: key -> xdotool prefix
+MOD_PREFIX = {
+    "Control_L": "ctrl", "Control_R": "ctrl",
+    "Alt_L": "alt", "Alt_R": "alt",
+    "Super_L": "super", "Super_R": "super",
+}
+
+FONT_LATIN = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+]
+FONT_CJK = [
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+]
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as fh:
+            fh.write("%.3f %s\n" % (time.time(), msg))
+    except Exception:
+        pass
+
+
+def first_existing(paths):
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return paths[0]
+
+
+def to_xdata(img):
+    """RGBA image -> ZPixmap bytes (this visual is blue-first: byte0=blue).
+
+    Note img.split() yields (R, G, B, A): naming those bands b,g,r,a is what
+    silently un-does the swap - verified by screenshot sampling.
+    """
+    r, g, b, a = img.convert("RGBA").split()
+    return Image.merge("RGBA", (b, g, r, a)).tobytes()
+
+
+def bus_env():
+    """Environment carrying the session bus address: .xinitrc creates the
+    bus for startx sessions and publishes it in BUS_FILE."""
+    env = dict(os.environ)
+    try:
+        with open(BUS_FILE) as fh:
+            text = fh.read()
+    except OSError:
+        return env
+    for key, val in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=['\"]?([^'\";]+)",
+                               text):
+        env[key] = val
+    return env
+
+
+def pick_font(label, max_w, max_h, cjk=False):
+    """Font for a label: single characters take the base size (60% of the key
+    height), longer labels shrink until they fit with side margins, never
+    below MIN_FONT (spec 9.).  No wrapping ever - one line, always."""
+    path = first_existing(FONT_CJK if cjk else FONT_LATIN)
+    base = max(int(max_h * 0.6), MIN_FONT)
+    if len(label) == 1:
+        return ImageFont.truetype(path, base)
+    for size in range(base, MIN_FONT - 1, -1):
+        font = ImageFont.truetype(path, size)
+        if font.getlength(label) <= max_w - 8:
+            return font
+    return ImageFont.truetype(path, MIN_FONT)
+
+
+def resolve_sym(label, sym):
+    if sym:
+        return sym
+    # A single-character label is NOT automatically a keysym name: xdotool
+    # resolves the token with XStringToKeysym, whose canonical names for
+    # symbols are minus/equal/underscore/... - the raw "-", "=", "_" return
+    # NoSymbol and xdotool rejects or silently ignores them ("Invalid key
+    # sequence '-'" / "No such key name '='. Ignoring it.").  Measured on
+    # hardware 2026-10-04 (A34): sending raw labels delivered 15 of 47
+    # keys through xev - every letter and digit (which happen to BE
+    # canonical names) plus the canonical controls - while all 32 symbol
+    # keys arrived at nothing, which is why "- could not output".  SYM
+    # maps every symbol label to its canonical name, so it must be
+    # consulted BEFORE the len==1 fallback; that fallback stays for
+    # letters and digits.  (This short-circuit used to come first, which
+    # made SYM dead code for exactly the keys it exists to fix.)
+    if label in SYM:
+        return SYM[label]
+    return label
+
+
+class OSK(object):
+    def __init__(self, target=None):
+        self.dpy = display.Display()
+        self.scr = self.dpy.screen()
+        self.root = self.scr.root
+        self.depth = self.scr.root_depth
+        self.visual = self.scr.root_visual
+        # A9: the desktop is not always the 640x480 handheld panel any more.
+        # The board is sized from the *real* root geometry (full width, key
+        # height scaled in whole steps), so a parked resident keyboard can
+        # never be left visible at a stale 480px y on a larger screen.
+        self.screen_w = self.scr.width_in_pixels
+        self.screen_h = self.scr.height_in_pixels
+        self.ui_scale = 2 if self.screen_h >= 720 else 1
+        set_ui_scale(self.ui_scale, self.screen_w)
+        self.x_off = max(0, (self.screen_w - W) // 2)
+        self.pos_y = self.screen_h - H
+        self.hidden_y = self.screen_h + 10
+        self.target = target          # window id fed by xkbd -window
+        self.popup_target = None      # (A75) dmenu/rofi grab owner, if up
+        self.page = 0                 # 0 = main, 1 = shift page
+        self.sticky = []              # one-shot modifiers, xdotool prefixes
+        self.caps_on = False          # internal caps: display + keysym only
+        self.shift_mode = "off"       # off | once (auto-off) | lock (double-tap)
+        self.shift_tap = 0.0          # time of the previous Shift tap
+        self.ime_zh = False           # fcitx5 state; the IME key shows it
+        self.sel = None               # (row, col) currently highlighted
+        self.cands = []               # words in the candidate row
+        self.cand_cursor = -1         # highlighted word index (fcitx5 cursor)
+        self.font_path_latin = first_existing(FONT_LATIN)
+        self.font_path_cjk = first_existing(FONT_CJK)
+        self.fonts = {}
+        self._pixels = {}             # rgb tuple -> allocated pixel
+        self.key_index = {}           # key window id -> (row, col)
+        self.row_ids = set()          # row container window ids
+        self.top = None
+        self.rows = []                # layout of the current page
+        self.win_rows = []            # row container windows
+        self.win_keys = []            # key windows [row][col]
+        self.gc = None
+        self.hidden = False           # resident: parked below the panel
+        self.ctl = None               # FIFO fd (ctl_setup), None=legacy
+        self.theme_name = _theme_name()  # apply_theme() watches for flips
+
+    # ------------------------------------------------------------ windows
+    def _sync_geometry(self):
+        """Re-read the root window size (RandR can change it while we live)."""
+        g = self.root.get_geometry()
+        self._apply_geometry(g.width, g.height)
+
+    def _apply_geometry(self, sw, sh):
+        """Adopt a new root size / UI scale, re-laying the whole board out.
+
+        A scale change normally restarts the tty1 session (rg40xxv-hdmi), but
+        a same-scale root resize must not be ignored: 1920x1080 -> 1280x720 on
+        one HDMI output keeps scale=2 yet the old 1920px board would now hang
+        640px past the right edge (W = max(640*scale, root width)).  The old
+        code only moved the window: it kept W/H/ui_scale and therefore the
+        stale width, and only the getty restart masked it.
+
+        Reconfigure the existing windows instead of destroying and rebuilding
+        them: run() treats any DestroyNotify as "the X server is going away"
+        and would exit the resident on our own destroy.  The window count and
+        row/column structure never change (PAGE0/PAGE1 are fixed), only their
+        sizes and positions, so in-place resize is safe and cheap.
+        """
+        scale = 2 if sh >= 720 else 1
+        if (sw, sh, scale) == (self.screen_w, self.screen_h,
+                               self.ui_scale):
+            return
+        self.screen_w, self.screen_h = sw, sh
+        self.ui_scale = scale
+        set_ui_scale(scale, sw)
+        self.x_off = max(0, (sw - W) // 2)
+        self.pos_y = sh - H
+        self.hidden_y = sh + 10
+        if not self.win_rows or self.top is None:
+            return                    # still between __init__ and build()
+        self._resize_tree()
+
+    def _resize_tree(self):
+        """Resize every window to the current W/H/ROW_H and repaint."""
+        self.layout(self.page)
+        self.top.configure(
+            x=self.x_off,
+            y=self.hidden_y if self.hidden else self.pos_y,
+            width=W, height=H)
+        for ri, row in enumerate(self.rows):
+            rw = self.win_rows[ri]
+            rw.configure(y=row[0]["ry"], width=W, height=ROW_H)
+            keys = self.win_keys[ri]
+            for ci, k in enumerate(row):
+                keys[ci].configure(x=int(k["x"]), width=int(k["w"]),
+                                   height=ROW_H)
+        self.draw_static()
+        self.draw_all_keys(self.sel)
+        self.dpy.sync()
+        log("geometry %dx%d scale=%d W=%d H=%d" % (
+            self.screen_w, self.screen_h, self.ui_scale, W, H))
+
+    def build(self):
+        # Pre-allocate every back-pixel colour BEFORE the first window
+        # exists: alloc_color is a round trip and it used to flush the
+        # already-queued "top + row0 + its keys" mid-build, so nav could
+        # catch a half-built tree - it logged "grid: [14]" (one row) 224 ms
+        # before run() and then navigated a one-row keyboard for the whole
+        # session, which is what reads as "the d-pad skips keys". Warming
+        # the cache makes build() issue no request at all, so the window
+        # tree only ever becomes visible complete (first PutImage flushes
+        # build+image together) or not at all (nav just polls again).
+        for rgb in (BG, KEY_LETTER, KEY_CTRL):
+            self.pixel(rgb)
+
+        ev = (X.ExposureMask | X.StructureNotifyMask |
+              X.PointerMotionMask | X.ButtonPressMask | X.VisibilityChangeMask)
+
+        # override-redirect: no WM involvement at all - no tiling, no border,
+        # no click-to-focus stealing the terminal's focus.  Start parked
+        # (y=HIDDEN_Y) when resident: the window is mapped and drawn at once
+        # but never on screen, so the first show is a pure move.
+        #
+        # CWBackingStore=Always is the (A10) video fix, measured on this
+        # server: parking a plain window off-screen and moving it back does
+        # NOT preserve its pixels - the return trip delivered an Expose, and
+        # the keyboard's Expose handler repaints the whole board one key at a
+        # time (draw_all_keys -> put -> dpy.sync per key, ~60 round trips),
+        # so every open showed the keys painting themselves in over ~400ms.
+        # The same experiment with backing_store=Always delivered ZERO
+        # Exposes on the way back, i.e. the server keeps the pixels and the
+        # show really is the single ConfigureWindow it claims to be.  Costs
+        # ~700KB of server pixmap for a keyboard that is parked all day -
+        # and it is what makes the open atomic instead of a 400ms wipe.
+        self.top = self.root.create_window(
+            self.x_off, self.hidden_y if self.hidden else self.pos_y,
+            W, H, 0, self.depth,
+            X.InputOutput, self.visual,
+            value_mask=(X.CWBackPixel | X.CWEventMask | X.CWOverrideRedirect
+                        | X.CWBackingStore),
+            back_pixel=self.pixel(BG), override_redirect=True, event_mask=ev,
+            backing_store=X.Always)
+        # nav parses this exact string out of xwininfo -root -tree
+        self.top.set_wm_name("xvkbd - Virtual Keyboard")
+        self.top.set_wm_class("xvkbd", "XVkbd")
+
+        self.layout(self.page)
+
+        self.win_rows, self.win_keys = [], []
+        for ri, row in enumerate(self.rows):
+            ry = row[0]["ry"]
+            # nav: row containers must be 600..650 wide, <=45 tall, with kids
+            # same CWBackingStore=Always as the top window (A10): without it
+            # these rows Expose individually on the way back on screen and
+            # the background repaints at a different moment from the keys
+            rw = self.top.create_window(
+                0, ry, W, ROW_H, 0, self.depth, X.InputOutput, self.visual,
+                value_mask=(X.CWBackPixel | X.CWEventMask | X.CWBackingStore),
+                back_pixel=self.pixel(BG), event_mask=ev,
+                backing_store=X.Always)
+            keys = []
+            for ci, k in enumerate(row):
+                # each key needs it too: they are the ones whose labels were
+                # appearing one row at a time in the recording
+                kw = rw.create_window(
+                    int(k["x"]), 0, int(k["w"]), ROW_H, 0, self.depth,
+                    X.InputOutput, self.visual,
+                    value_mask=(X.CWBackPixel | X.CWEventMask |
+                                X.CWBackingStore),
+                    back_pixel=self.pixel(self.group_bg(k["group"])),
+                    event_mask=ev, backing_store=X.Always)
+                # children start unmapped and mapping the parent does NOT
+                # map them - without this the keys stay invisible and only
+                # the top window's background shows through
+                kw.map()
+                keys.append(kw)
+                self.key_index[kw.id] = (ri, ci)
+            rw.map()
+            self.win_rows.append(rw)
+            self.row_ids.add(rw.id)
+            self.win_keys.append(keys)
+
+        self.gc = self.top.create_gc(graphics_exposures=False)
+        self.top.map()
+        self.top.configure(stack_mode=X.Above)
+        self.dpy.sync()
+
+    def group_bg(self, group):
+        return KEY_CTRL if group == C else KEY_LETTER
+
+    def pixel(self, rgb):
+        """RGB tuple -> X pixel value.
+
+        CWBackPixel wants an integer; handing it the tuple cleared the row
+        containers to black (the key gaps showed it).  TrueColor so the
+        allocation is exact.
+        """
+        if rgb not in self._pixels:
+            r, g, b = rgb
+            col = self.scr.default_colormap.alloc_color(r * 257, g * 257,
+                                                       b * 257)
+            self._pixels[rgb] = col.pixel
+        return self._pixels[rgb]
+
+    # ------------------------------------------------------------- layout
+    def layout(self, page):
+        """Compute key geometry for a page; absolute centres are what nav
+        warps to, so this must mirror the window tree exactly.
+
+        Boundaries are rounded from the *running span sum*, not per key:
+        per-key int() truncation made gaps alternate between 2 and 3px and
+        left 7px unused at the right edge (measured on hardware).  With
+        cumulative rounding every gap is exactly GAP and the row ends at
+        W-GAP, mirroring the left margin.
+        """
+        rows_src = PAGE0 if page == 0 else PAGE1
+        other_src = PAGE1 if page == 0 else PAGE0
+        top = CAND_H + 1 + 1 + 1        # candidate row + separator + slack
+        out = []
+        for ri, row in enumerate(rows_src):
+            spans = sum(k[2] for k in row)
+            usable = W - GAP * (len(row) + 1)
+            x = GAP
+            acc = 0.0                   # spans consumed before this key
+            keys = []
+            for ci, (label, sym, span, group) in enumerate(row):
+                acc += span
+                # boundary rounded once from the running sum, both sides
+                w = (int(round(usable * acc / spans))
+                     - int(round(usable * (acc - span) / spans)))
+                # corner sub-symbol: the other page's label in the same
+                # slot, but only single non-alpha characters (1 -> !, ! -> 1,
+                # [ -> { ...).  Letters have none - the whole Shift page is
+                # their "other symbol".
+                sub = other_src[ri][ci][0]
+                if not (len(sub) == 1 and not sub.isalpha()
+                        and sub != label):
+                    sub = None
+                keys.append({
+                    "label": label, "sym": resolve_sym(label, sym),
+                    "span": span, "group": group, "x": x, "w": w,
+                    "ry": top, "y": top, "sub": sub,
+                    "cx": x + w / 2.0, "cy": top + ROW_H / 2.0,
+                    "cjk": label == "中/英",
+                })
+                x += w + GAP
+            out.append(keys)
+            top += ROW_H + GAP
+        self.rows = out
+        return out
+
+    # ----------------------------------------------------------- rendering
+    def font_for(self, key, size=None):
+        path = self.font_path_cjk if key["cjk"] else self.font_path_latin
+        if size is None:
+            size = max(int(ROW_H * 0.6), MIN_FONT)
+        ck = (path, size)
+        if ck not in self.fonts:
+            self.fonts[ck] = ImageFont.truetype(path, size)
+        return self.fonts[ck]
+
+    def key_font(self, key, label=None):
+        """Auto-shrinking label font (spec 9.)."""
+        path = self.font_path_cjk if key["cjk"] else self.font_path_latin
+        if label is None:
+            label = key["label"]
+        base = max(int(ROW_H * 0.6), MIN_FONT)
+        if len(label) == 1:
+            ck = (path, base)
+        else:
+            chosen = base
+            for size in range(base, MIN_FONT - 1, -1):
+                ck = (path, size)
+                f = self.fonts.get(ck) or ImageFont.truetype(path, size)
+                self.fonts[ck] = f
+                if f.getlength(label) <= key["w"] - 8:
+                    chosen = size
+                    break
+            ck = (path, chosen)
+        if ck not in self.fonts:
+            self.fonts[ck] = ImageFont.truetype(path, ck[1])
+        return self.fonts[ck]
+
+    def render_key(self, ri, ci, selected=False):
+        key = self.rows[ri][ci]
+        w, h = int(key["w"]), ROW_H
+        sym = key["sym"]
+        # persistent state, drawn exactly like the hover highlight so the
+        # style stays uniform: sticky Shift (once or locked) and caps stay
+        # lit; the IME key only changes its label (中 vs 英)
+        state_on = ((sym == "SHIFT" and self.shift_mode != "off")
+                    or (sym == "Caps_Lock" and self.caps_on))
+        active = selected or state_on
+        bg = HILITE_BG if active else self.group_bg(key["group"])
+        img = Image.new("RGBA", (w, h), bg + (255,))
+        d = ImageDraw.Draw(img)
+        # heavier border when selected, label untouched (spec 3.)
+        d.rectangle([0, 0, w - 1, h - 1],
+                    outline=HILITE if active else KEY_EDGE,
+                    width=2 if active else 1)
+        if sym == "IME":
+            label = "中" if self.ime_zh else "英"
+        else:
+            label = key["label"]
+            # letters follow Shift XOR Caps - exactly one of them pressed
+            # means uppercase, both or neither means lowercase (spec: the
+            # Shift page shows big letters, caps alone also shows them)
+            if key["group"] == L and len(label) == 1 and label.isalpha():
+                up = (self.page == 1) != self.caps_on
+                label = label.upper() if up else label.lower()
+        font = self.key_font(key, label)
+        bbox = d.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        d.text(((w - tw) / 2.0 - bbox[0], (h - th) / 2.0 - bbox[1]),
+               label, font=font, fill=FG + (255,))
+        # dim sub-symbol in the top-right corner: the same key's character
+        # on the other page (1 !, [ {, / ? ...), small enough never to
+        # collide with the centred main label
+        sub = key.get("sub")
+        if sub:
+            base = max(int(ROW_H * 0.6), MIN_FONT)
+            ssize = max(SUB_FONT_MIN, int(base * 0.6))
+            ck = (self.font_path_latin, ssize)
+            if ck not in self.fonts:
+                self.fonts[ck] = ImageFont.truetype(self.font_path_latin,
+                                                    ssize)
+            sf = self.fonts[ck]
+            sb = d.textbbox((0, 0), sub, font=sf)
+            d.text((w - (sb[2] - sb[0]) - 3 - sb[0], 3 - sb[1]), sub,
+                   font=sf, fill=FG_SUB + (255,))
+        # locked-Shift marker: filled square so lock reads differently
+        # from one-shot even though both share the lit style
+        if sym == "SHIFT" and self.shift_mode == "lock":
+            d.rectangle([3, 3, 6, 6], fill=HILITE + (255,))
+        return img
+
+    def put(self, img, drawable, dst_x=0, dst_y=0):
+        """Blit in horizontal bands.
+
+        X11 caps one request at 65535*4 bytes (RequestLength is a CARD16),
+        and PutImage carries the whole payload - a 640x240 background is
+        614400 bytes and dies with "ushort format requires 0 <= n <= 65535".
+        The band height is therefore derived from the image width: a fixed
+        64 rows was safe at 640px, but on a 1920px HDMI desktop 64 rows are
+        491520 bytes and overflow the cap again (a crashed resident OSK is
+        invisible to the user, so it looked like the keyboard never opened).
+        """
+        band = max(1, 240000 // max(1, img.width * 4))
+        h, w = img.height, img.width
+        y = 0
+        while y < h:
+            chunk = min(band, h - y)
+            piece = img.crop((0, y, w, y + chunk))
+            protocol.request.PutImage(
+                display=self.dpy.display, drawable=drawable, gc=self.gc,
+                format=X.ZPixmap, width=w, height=chunk,
+                depth=self.depth, left_pad=0,
+                dst_x=int(dst_x), dst_y=int(dst_y + y),
+                data=to_xdata(piece))
+            y += chunk
+        self.dpy.sync()
+
+    def draw_static(self):
+        """Background, candidate row and the two thin separator lines that
+        divide terminal area from keyboard area (spec 1.).
+
+        The row containers are painted explicitly too: on this server their
+        background is never cleared, so the key gaps came up black with
+        stray undefined colours instead of the keyboard background.
+        """
+        img = Image.new("RGBA", (W, H), BG + (255,))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W - 1, CAND_H - 1], fill=CAND_BG + (255,))
+        d.line([(0, 0), (W - 1, 0)], fill=SEP + (255,), width=1)
+        d.line([(0, CAND_H), (W - 1, CAND_H)], fill=SEP + (255,), width=1)
+        self.put(img, self.top)
+        for rw in self.win_rows:
+            self.put(Image.new("RGBA", (W, ROW_H), BG + (255,)), rw)
+        self.draw_candidates()
+
+    @staticmethod
+    def _cand_y(d, font, text, band):
+        """Ink-box vertical centring for the candidate row - the same
+        method render_key already uses for key labels.
+
+        The old code drew at a fixed top y=4. PIL's default anchor puts
+        the ASCENDER line at that y, and CJK faces run 1.16-1.4 em of
+        ascender (WQY ZenHei even more), so at font size 16 the baseline
+        landed around y22-26 inside a 23 px band: the glyphs sat jammed
+        against the bottom edge, half clipped, and the row read as
+        offset downward and unclear - the reported 候选框下偏看不清.
+        Measuring the real ink box and centring by it works for any face
+        and size instead of guessing.
+        """
+        bb = d.textbbox((0, 0), text, font=font)
+        return (band - (bb[3] - bb[1])) / 2.0 - bb[1]
+
+    def draw_candidates(self):
+        """The lookup row above the first key row (spec 11.).
+
+        Drawn at y=1 with height CAND_H-1 so it never paints over the 1px
+        separator at y=0 that marks the terminal/keyboard boundary.
+        """
+        img = Image.new("RGBA", (W, CAND_H - 1), CAND_BG + (255,))
+        d = ImageDraw.Draw(img)
+        if self.cands:
+            # CAND_H doubles on HDMI (24 -> 48) but these were fixed pixels:
+            # the row grew while the words stayed 16px in its top-left corner,
+            # i.e. much smaller and not centred.  Scale font and gaps with the
+            # board, like every key already does.
+            font = ImageFont.truetype(self.font_path_cjk, 16 * UI_SCALE)
+            band = CAND_H - 1
+            x = 6 * UI_SCALE
+            for i, word in enumerate(self.cands[:8]):
+                cur = (i == self.cand_cursor)
+                mark = "[%d]" % (i + 1)
+                y_m = self._cand_y(d, font, mark, band)
+                d.text((x, y_m), mark, font=font,
+                       fill=(HILITE + (255,) if cur
+                             else (130, 140, 155, 255)))
+                x += font.getlength(mark) + 3 * UI_SCALE
+                y_w = self._cand_y(d, font, word, band)
+                d.text((x, y_w), word, font=font,
+                       fill=(HILITE if cur else FG) + (255,))
+                x += font.getlength(word) + 12 * UI_SCALE
+        self.put(img, self.top, 0, 1)
+
+    def show_candidates(self, words):
+        """Public hook: set the words shown above the first row."""
+        self.cands = list(words)
+        self.draw_candidates()
+
+    def read_ime_state(self):
+        """Refresh the candidate strip from the panel helper's state file.
+
+        rg40xxv-osk-ime publishes it atomically (tmp + rename) on every
+        fcitx5 update, so a plain re-read between key presses and on the
+        select ticks is always a consistent snapshot - no DBus needed in
+        this process. A change redraws only the strip, never the keys."""
+        try:
+            with open(IME_STATE) as fh:
+                st = json.load(fh)
+        except (OSError, ValueError) as exc:
+            # A dead/crashed panel helper must not freeze the strip on its
+            # last words: clear once (so the user never types against a
+            # ghost candidate row) and log only on the transition, not 5x/s
+            # for as long as the keyboard is open.
+            if self.cands or self.cand_cursor != -1:
+                self.cands = []
+                self.cand_cursor = -1
+                try:
+                    self.draw_candidates()
+                except Exception as derr:
+                    log("cand clear failed: %r" % (derr,))
+            err = "%r" % (exc,)
+            if err != getattr(self, "_ime_err", None):
+                self._ime_err = err
+                log("ime state unreadable: %s" % err)
+            return                          # helper not running: stay empty
+        self._ime_err = None
+        words = list(st.get("words") or []) if st.get("show") else []
+        try:
+            cursor = int(st.get("cursor", -1))
+        except (TypeError, ValueError):
+            cursor = -1
+        if words == self.cands and cursor == self.cand_cursor:
+            return
+        self.cands = words
+        self.cand_cursor = cursor
+        try:
+            self.draw_candidates()
+            log("cand %d cur=%d" % (len(words), cursor))
+        except Exception as exc:
+            log("cand draw failed: %r" % (exc,))
+
+    def draw_all_keys(self, selected=None):
+        for ri, row in enumerate(self.rows):
+            for ci in range(len(row)):
+                self.put(self.render_key(ri, ci, (ri, ci) == selected),
+                         self.win_keys[ri][ci])
+
+    # ------------------------------------------------------------ selection
+    def key_at(self, root_x, root_y):
+        """(row, col) under the pointer, or None when outside the keys."""
+        lx, ly = root_x - self.x_off, root_y - self.pos_y
+        for ri, row in enumerate(self.rows):
+            ry = row[0]["ry"]
+            if not (ry <= ly < ry + ROW_H):
+                continue
+            for ci, k in enumerate(row):
+                if k["x"] <= lx < k["x"] + k["w"]:
+                    return ri, ci
+        return None
+
+    def set_selected(self, sel):
+        if sel == self.sel:
+            return
+        old, self.sel = self.sel, sel
+        if old is not None and old[0] < len(self.win_keys):
+            self.put(self.render_key(old[0], old[1], False),
+                     self.win_keys[old[0]][old[1]])
+        if sel is not None:
+            self.put(self.render_key(sel[0], sel[1], True),
+                     self.win_keys[sel[0]][sel[1]])
+
+    # --------------------------------------------------------------- typing
+    def _popup_window(self):
+        """(A75) Window id of a visible dmenu/rofi popup, else None.
+
+        These pickers call XGrabKeyboard but never XSetInputFocus, so the
+        focused window stays the terminal behind them.  Typing into that
+        terminal means fcitx's XIM context owns the key and a six-digit
+        colour turns into a pinyin composition; the grab owner has no
+        input method, so focus it and the raw key reaches the menu.
+        """
+        try:
+            stack = [self.root]
+            while stack:
+                w = stack.pop()
+                try:
+                    cls = w.get_wm_class()
+                except Exception:
+                    cls = None
+                if cls and any(c.lower() in POPUP_CLASSES for c in cls):
+                    return w.id
+                try:
+                    stack.extend(w.query_tree().children)
+                except Exception:
+                    pass
+        except Exception as exc:
+            log("popup probe failed: %r" % (exc,))
+        return None
+
+    def type_keysym(self, sym):
+        """Re-assert focus on the target, then inject with XTEST.
+
+        (A75) Prefer the dmenu/rofi grab owner when one is up: focusing it
+        is what lets a raw key through the terminal's IME context.
+
+        (A129) Probe the grab owner on every key press instead of trusting
+        the id cached when the keyboard was raised.  A picker that maps while
+        the keyboard is ALREADY up (opened by hand first, then dmenu/rofi)
+        would otherwise leave the cached target pointing at the window that
+        had focus before the picker, so every typed key went there and the
+        menu silently never saw it.  A click on the keyboard is a pointer
+        event, which the picker's keyboard grab does not intercept, so this
+        is the path that makes "开键盘 -> 再开 dmenu" usable.
+        """
+        popup = self._popup_window()
+        self.popup_target = popup     # keep a closed picker from lingering
+        for wid in (popup, self.target):
+            if not wid:
+                continue
+            try:
+                self.dpy.set_input_focus(wid, X.RevertToParent,
+                                         X.CurrentTime)
+                self.dpy.sync()
+                break
+            except Exception as exc:
+                log("set_input_focus(0x%x) failed: %r" % (wid, exc))
+        combo = "+".join(self.sticky + [sym]) if self.sticky else sym
+        try:
+            p = subprocess.run(["xdotool", "key", "--clearmodifiers", combo],
+                               check=False, capture_output=True, timeout=3)
+            # check=False hid A34 completely: a rejected keysym returns rc=2
+            # while a NoSymbol token returns rc=0 with the warning on stderr
+            # - both silent. Log either shape so a dead key can never go
+            # untraceless again (success prints nothing on stderr).
+            if p.returncode or p.stderr:
+                log("xdotool key %s rc=%s err=%s" % (
+                    combo, p.returncode,
+                    p.stderr.decode("utf-8", "replace").strip()[:160]))
+        except Exception as exc:
+            log("xdotool key %s failed: %r" % (combo, exc))
+        if self.sticky:
+            # one-shot: a Ctrl+X combo consumes the held modifiers
+            self.sticky = []
+            self.sync_mod_highlight()
+
+    def fcitx_call(self, method):
+        """Call one org.fcitx.Fcitx.Controller1 method, return reply text.
+
+        Measured on hardware: fcitx5-remote (sd-bus based) never changed
+        the state here, while dbus-send works - as long as at least one
+        XIM client is connected (xterm must start with
+        XMODIFIERS=@im=fcitx, see .xinitrc), because every Controller1
+        method acts on the focused input context."""
+        try:
+            p = subprocess.run(
+                ["dbus-send", "--session", "--print-reply",
+                 "--dest=org.fcitx.Fcitx5", "/controller",
+                 "org.fcitx.Fcitx.Controller1." + method],
+                env=bus_env(), capture_output=True, text=True, timeout=2)
+            return p.stdout
+        except Exception as exc:
+            log("fcitx %s failed: %r" % (method, exc))
+            return ""
+
+    def toggle_ime(self):
+        """Chinese/English switch, drawn on the keyboard itself."""
+        out = self.fcitx_call("Toggle")
+        log("ime Toggle -> %s" %
+           (out.splitlines()[-1].strip() if out else "no reply"))
+
+    def sync_mod_highlight(self):
+        """Re-draw modifier keys whose sticky state changed."""
+        for ri, row in enumerate(self.rows):
+            for ci, k in enumerate(row):
+                if k["sym"] in MOD_PREFIX:
+                    on = MOD_PREFIX[k["sym"]] in self.sticky
+                    self.put(self.render_key(ri, ci, on),
+                             self.win_keys[ri][ci])
+
+    # -------------------------------------------------------------- actions
+    def tap_shift(self):
+        """Shift semantics: one tap = one-shot (the next character only),
+        a second tap inside SHIFT_TAP_S = lock until tapped again."""
+        # monotonic, not wall clock: an NTP step right after boot must not
+        # turn a deliberate double tap into a single one (or vice versa).
+        now = time.monotonic()
+        double = (now - self.shift_tap) <= SHIFT_TAP_S
+        self.shift_tap = now
+        if self.shift_mode == "lock":
+            self.shift_mode = "off"          # tap while locked: unlock
+        elif double:
+            self.shift_mode = "lock"         # double-tap: caps-style lock
+        elif self.shift_mode == "off":
+            self.shift_mode = "once"
+        else:
+            self.shift_mode = "off"          # second slow tap cancels
+        if (1 if self.shift_mode != "off" else 0) != self.page:
+            self.page = 1 if self.shift_mode != "off" else 0
+            self.layout(self.page)
+        # always redraw: the marker/highlight of the Shift key itself
+        # changes even when the page (and labels) stay put - once -> lock
+        self.draw_all_keys(self.sel)
+        log("shift mode=%s page=%d" % (self.shift_mode, self.page))
+
+    def query_ime(self):
+        """True when fcitx5 reports a Chinese engine active.
+
+        CurrentInputMethod: 'pinyin' -> Chinese, 'keyboard-*' -> English,
+        '' -> no XIM client connected (show English)."""
+        out = self.fcitx_call("CurrentInputMethod")
+        m = re.search(r'string "(.*)"', out)
+        im = m.group(1) if m else ""
+        return bool(im) and not im.startswith("keyboard")
+
+    def redraw_sym(self, sym):
+        """Repaint the first key carrying this keysym - for state that
+        changes without a click on it (IME toggled with Ctrl+Space in the
+        terminal, caps, ...)."""
+        for ri, row in enumerate(self.rows):
+            for ci, k in enumerate(row):
+                if k["sym"] == sym:
+                    self.put(self.render_key(ri, ci, (ri, ci) == self.sel),
+                             self.win_keys[ri][ci])
+                    return
+
+    def act(self, ri, ci):
+        key = self.rows[ri][ci]
+        sym = key["sym"]
+        log("act r%d c%d %s (%s)" % (ri, ci, key["label"], sym))
+        if sym == "SHIFT":
+            self.tap_shift()
+            return
+        if sym == "IME":
+            self.toggle_ime()
+            self.ime_zh = self.query_ime()
+            self.redraw_sym("IME")
+            return
+        if sym in MOD_PREFIX:
+            prefix = MOD_PREFIX[sym]
+            if prefix in self.sticky:
+                self.sticky.remove(prefix)
+            else:
+                self.sticky.append(prefix)
+            self.sync_mod_highlight()
+            return
+        if sym == "Caps_Lock":
+            # internal only: display + injected keysym already carry the
+            # state, so X's own lock is never touched (toggling it would
+            # fight xdotool's --clearmodifiers and double the case logic)
+            self.caps_on = not self.caps_on
+            self.redraw_sym("Caps_Lock")
+            return
+        # plain key: Shift XOR Caps picks the case of the injected keysym
+        if key["group"] == L and len(sym) == 1 and sym.isalpha():
+            up = (self.page == 1) != self.caps_on
+            sym = sym.upper() if up else sym.lower()
+        self.type_keysym(sym)
+        # one-shot Shift is consumed by the next character
+        if self.shift_mode == "once":
+            self.shift_mode = "off"
+            self.page = 0
+            self.layout(0)
+            self.draw_all_keys(self.sel)
+
+    # ----------------------------------------------------------------- loop
+    def drain_events(self, cap=500):
+        """Yield every event available right now.
+
+        build() and the redraws are a storm of PutImage round trips, and
+        python3-xlib queues the Expose/VisibilityNotify replies produce
+        alongside the socket reads.  Taking exactly one event per select()
+        wake left that stale queue in front forever: every wake consumed
+        an OLD event, and the ButtonPress behind it never reached act()
+        (measured: zero acts in the log while clicking worked fine on a
+        minimal test window).  So after the wake - or even on a pure
+        timeout, where the queue can be non-empty while the socket is
+        empty - drain the queue AND the socket completely."""
+        n = 0
+        while n < cap:
+            if self.dpy.pending_events():
+                yield self.dpy.next_event()
+            elif select.select([self.dpy], [], [], 0)[0]:
+                yield self.dpy.next_event()
+            else:
+                return
+            n += 1
+
+    # ---------------------------------------------------------- FIFO control
+    def ctl_setup(self):
+        """Open the toggle FIFO O_RDWR (never O_RDONLY: a read-only open
+        returns EOF the instant the toggle's writer exits, and would not
+        make the toggle's guarded open() detect us as a live reader the
+        way a held read end does).  Creates the FIFO when missing (fresh
+        /tmp after every boot)."""
+        try:
+            if not os.path.exists(CTL):
+                try:
+                    os.mkfifo(CTL, 0o666)
+                except OSError:
+                    pass              # toggle's send_osk won the race
+            elif not stat.S_ISFIFO(os.stat(CTL).st_mode):
+                # a stray regular file (shell `> path` O_CREAT - see
+                # send_osk) would make writes vanish into a dead inode
+                os.unlink(CTL)
+                try:
+                    os.mkfifo(CTL, 0o666)
+                except OSError:
+                    pass
+            self.ctl = os.open(CTL, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as exc:
+            log("ctl setup failed: %r" % (exc,))
+            self.ctl = None
+
+    def ctl_drain(self):
+        """Apply every command queued in the FIFO (batched, non-blocking)."""
+        if self.ctl is None:
+            return
+        while True:
+            try:
+                data = os.read(self.ctl, 4096)
+            except (BlockingIOError, OSError):
+                return
+            if not data:
+                return
+            for line in data.decode("utf-8", "replace").splitlines():
+                # forensic trail: which command arrived when (also how the
+                # show/hide ordering is proven in diag tests)
+                log("ctl: %r" % (line,))
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == "show":
+                    self.show(parts[1] if len(parts) > 1 else None)
+                elif parts[0] == "hide":
+                    self.hide()
+                elif parts[0] == "quit":
+                    log("quit (fifo)")
+                    # Do NOT unlink LOCK: it is flocked, and unlinking a
+                    # locked file lets the next instance create a *new* inode
+                    # and run alongside this one until it exits.
+                    sys.exit(0)
+
+    @staticmethod
+    def _parse_id(raw):
+        try:
+            return int(raw, 0)            # 0x4a100c or decimal
+        except ValueError:
+            try:
+                return int(raw, 16)       # bare hex from some callers
+            except ValueError:
+                return None
+
+    def _frame(self):
+        """rg40xxv-osk-frame as a module, loaded once and cached.
+
+        The file has no .py suffix, so SourceFileLoader is the way in.
+        Loaded lazily and defensively: a missing or broken frame helper may
+        cost the keyboard its window retract, never its ability to open.
+
+        Why in-process at all (A10): the toggle used to start
+        rg40xxv-osk-frame twice per open - once for the focus query, once
+        for the retract - and python3's startup on this board measures
+        74-124ms, i.e. ~190ms per invocation, while the work itself is
+        trivial (i3-msg get_tree 9ms, xdotool 16ms).  Measured off the
+        recording: the window used to settle 600-850ms after the keys, in
+        three visible steps; in-process it settles ~100ms after them, in
+        one.
+        """
+        if not hasattr(self, "_frame_cache"):
+            self._frame_cache = None
+            try:
+                import importlib.machinery
+                import importlib.util
+                path = "/usr/local/bin/rg40xxv-osk-frame"
+                loader = importlib.machinery.SourceFileLoader(
+                    "rg40xxv_frame", path)
+                spec = importlib.util.spec_from_loader("rg40xxv_frame",
+                                                       loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                self._frame_cache = mod
+            except Exception as exc:
+                log("frame module: %r" % (exc,))
+        return self._frame_cache
+
+    def _make_room(self, explicit):
+        """Float the typing window into the strip above the keys.
+
+        Called AFTER the keys are up on purpose: the window goes from
+        covering 23..480 to covering 23..280 while the keys cover 280..480
+        throughout, so nothing but the terminal's own reflow changes.  Going
+        the other way round would expose wallpaper for a frame before the
+        keys arrive.
+
+        `explicit` says the caller already named the target (a
+        `show <id>`); otherwise the focused window is re-read, because the
+        resident outlives focus changes and its remembered target may be a
+        window the user left long ago.
+        """
+        fm = self._frame()
+        if fm is None:
+            return
+        try:
+            fm.SCREEN_W = self.screen_w
+            fm.SCREEN_H = self.screen_h
+            fm.KB_FRAME_TOP = self.pos_y
+            wid = self.target if explicit else \
+                (fm.focused_wid() or self.target)
+            if not wid:
+                return
+            self.target = wid
+            fm.shrink(wid)
+            log("retracted target=0x%x" % wid)
+        except Exception as exc:
+            log("retract failed: %r" % (exc,))
+
+    def _give_back(self):
+        """Hand the strip back BEFORE parking (see _make_room).
+
+        The recording measured the other order at 250ms of exposed desktop:
+        the keys vanish instantly on hide() while the window is still
+        retracted, and nothing covers y=280..480 until restore() lands.  A
+        fifth of a second of wallpaper and desktop icons, twice per cycle.
+        Expanding first happens behind the opaque keys instead, so the hole
+        cannot appear at all.
+        """
+        fm = self._frame()
+        if fm is None:
+            return
+        try:
+            fm.SCREEN_W = self.screen_w
+            fm.SCREEN_H = self.screen_h
+            fm.KB_FRAME_TOP = self.pos_y
+            fm.restore()
+        except Exception as exc:
+            log("restore failed: %r" % (exc,))
+
+    def show(self, target=None):
+        """Raise the keyboard.  The point of the resident model: one
+        ConfigureWindow round trip - X kept the pixmap (window stayed
+        viewable while parked, and a move generates no Expose), so the
+        keys are on screen at once: no redraw, no cold start."""
+        if target is not None:
+            tid = self._parse_id(target)
+            if tid:
+                self.target = tid
+        self._sync_geometry()
+        self.apply_theme()     # a flip while parked: repaint before showing
+        if self.hidden:
+            self.hidden = False
+            self.popup_target = self._popup_window()   # (A75)
+            self.top.configure(x=self.x_off, y=self.pos_y, stack_mode=X.Above)
+            log("shown resident target=%s popup=%s" % (
+                self.target, self.popup_target))
+            self.dpy.flush()
+            # The keys are up; now make the window give up the strip (which
+            # happens behind them).  Never before: see _make_room.
+            self._make_room(target is not None)
+            # While parked, run() skips IME/candidate polling - a dbus-send
+            # tick blocks 200-300ms and that used to sit on the critical
+            # path of exactly this show.  The keys are on screen already;
+            # only the IME corner and the candidate strip catch up now.
+            self.ime_zh = self.query_ime()
+            self.redraw_sym("IME")
+            self.read_ime_state()
+            return
+        # already on screen: re-raise only (something may be above)
+        self.top.configure(stack_mode=X.Above)
+        log("raised target=%s" % (self.target,))
+        self.dpy.flush()
+
+    def hide(self):
+        """Park below the panel instead of dying - the next show is a move."""
+        if not self.hidden:
+            self.hidden = True
+            self.popup_target = None
+            if self.sel is not None:
+                # unhighlight while the key is still on screen so a reopen
+                # never inherits a stale selection
+                self.set_selected(None)
+            # back BEFORE parking: while the keys are still up the window
+            # can re-expand into 23..480 invisibly (see _give_back)
+            self._give_back()
+            self._sync_geometry()
+            self.top.configure(x=self.x_off, y=self.hidden_y)
+            log("hidden resident")
+            self.dpy.flush()
+
+    def apply_theme(self):
+        """Follow a day/night flip while resident (spec (l) + (o)).
+
+        The old spawn-per-open model re-read the palette on every open;
+        a resident outlives the 18:00 switch, so it checks the switcher's
+        state file itself (name compare - cheap, ~0.1ms, once a second and
+        before every show) and on a change swaps the module colour globals
+        (render_key / draw_static / draw_candidates read them at call
+        time), re-paints the window backgrounds (the gaps between keys
+        show CWBackPixel) and redraws everything."""
+        name = _theme_name()
+        if name == self.theme_name:
+            return
+        self.theme_name = name
+        th = THEMES.get(name, THEMES["day"])
+        global BG, CAND_BG, SEP, KEY_LETTER, KEY_CTRL, KEY_EDGE, FG, \
+            HILITE, HILITE_BG, FG_SUB
+        BG = th["bg"]
+        CAND_BG = th["cand_bg"]
+        SEP = th["sep"]
+        KEY_LETTER = th["key_letter"]
+        KEY_CTRL = th["key_ctrl"]
+        KEY_EDGE = th["key_edge"]
+        FG = th["fg"]
+        HILITE = th["hilite"]
+        HILITE_BG = th["hilite_bg"]
+        FG_SUB = th["fg_sub"]
+        try:
+            self.top.configure(back_pixel=self.pixel(BG))
+            for rw in self.win_rows:
+                rw.configure(back_pixel=self.pixel(BG))
+            for ri, row in enumerate(self.rows):
+                if ri >= len(self.win_keys):
+                    break
+                for ci, k in enumerate(row):
+                    if ci < len(self.win_keys[ri]):
+                        self.win_keys[ri][ci].configure(
+                            back_pixel=self.pixel(self.group_bg(k["group"])))
+        except Exception as exc:
+            log("theme back_pixel: %r" % (exc,))
+        self.draw_static()
+        self.draw_all_keys(self.sel)
+        self.dpy.flush()
+        log("theme -> %s (repaint)" % (name,))
+
+    def run(self):
+        log("started target=%s hidden=%s" % (self.target, self.hidden))
+        if not self.hidden:
+            # Parked processes skip all IME/candidate/theme polling: each
+            # dbus-send tick blocks 200-300ms, and that delay used to land
+            # on the critical path of the next show.  show() refreshes the
+            # corner when the keyboard comes back on screen instead.
+            self.ime_zh = self.query_ime()
+            self.redraw_sym("IME")
+        next_ime = time.monotonic() + 1.0
+        while True:
+            # Block up to 0.5 s for socket activity; the timeout doubles
+            # as the IME poll tick (the state can change without anyone
+            # touching the keyboard - Ctrl+Space in the terminal - and the
+            # 中/英 key has to follow it either way).  After every wake the
+            # full backlog is drained by drain_events().
+            # Chinese mode polls tighter (0.2 s) so the candidate strip
+            # picks up fcitx5's update between thumb presses; English
+            # stays at 0.5 s. Both double as the IME state poll tick.
+            # Parked: fixed 0.5 s, no subprocess work - the FIFO command
+            # itself must be picked up in single-digit milliseconds.
+            if self.hidden:
+                tick = 0.5
+            else:
+                tick = 0.2 if (self.ime_zh or self.cands) else 0.5
+            rlist = [self.dpy]
+            if self.ctl is not None:
+                rlist.append(self.ctl)
+            ready = select.select(rlist, [], [], tick)[0]
+            if self.ctl is not None and self.ctl in ready:
+                self.ctl_drain()          # show/hide arrives with ~ms latency
+            for ev in self.drain_events():
+                if ev.type == X.MotionNotify:
+                    if self.hidden:
+                        continue          # parked: ignore stray motion
+                    self.set_selected(self.key_at(ev.root_x, ev.root_y))
+                elif ev.type == X.ButtonPress and ev.detail == 1:
+                    if self.hidden:
+                        continue          # parked: never type
+                    sel = self.key_at(ev.root_x, ev.root_y)
+                    if sel is not None:
+                        self.set_selected(sel)
+                        self.act(sel[0], sel[1])
+                        # keep the keyboard above anything the click raised
+                        self.top.configure(stack_mode=X.Above)
+                elif ev.type == X.Expose:
+                    if ev.count != 0:
+                        continue      # wait for the last in the series
+                    if ev.window.id == self.top.id:
+                        self.draw_static()
+                        self.draw_all_keys(self.sel)
+                    elif ev.window.id in self.row_ids:
+                        # row containers must show the keyboard background
+                        # in the key gaps, never raw uncleared pixels
+                        self.put(Image.new("RGBA", (W, ROW_H), BG + (255,)),
+                                 ev.window)
+                    else:
+                        # an uncovering clears a key to its background
+                        # colour, so face and label have to be put back
+                        spot = self.key_index.get(ev.window.id)
+                        if spot is not None:
+                            self.put(self.render_key(
+                                spot[0], spot[1], spot == self.sel),
+                                self.win_keys[spot[0]][spot[1]])
+                elif ev.type == X.VisibilityNotify:
+                    # X spec: 0 = VisibilityUnobscured (constant not exposed
+                    # by python3-xlib, so compare the numeric value)
+                    # Parked windows legitimately report "obscured" - never
+                    # let that raise the keyboard back on screen by itself.
+                    if self.hidden:
+                        continue
+                    if ev.state != 0:
+                        self.top.configure(stack_mode=X.Above)
+                elif ev.type == X.DestroyNotify:
+                    return            # window gone: leave run() for good
+
+            # candidate strip sync (state file from the panel helper) and
+            # periodic IME/theme sync - both are pointless while parked
+            # (show() refreshes on the way in), so keep the hidden process
+            # free of subprocesses: that is what makes show latency ~ms.
+            if self.hidden:
+                continue
+            self.read_ime_state()
+
+            now = time.monotonic()
+            if now >= next_ime:
+                next_ime = now + 1.0
+                self.apply_theme()   # day/night flip while resident
+                zh = self.query_ime()
+                if zh != self.ime_zh:
+                    self.ime_zh = zh
+                    self.redraw_sym("IME")
+
+
+def parse_args(argv):
+    """-window/--window 0x... (xvkbd contract), --resident, --show [id].
+
+    --resident = session-start form (.xinitrc): build, draw, PARK off
+    screen; the first toggle then only moves the window.  Every other
+    form starts visible (legacy behaviour).  All forms stay alive on
+    close - close is a move, not a death; only X going away ends us."""
+    target = None
+    resident = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-window", "--window", "--show") and i + 1 < len(argv) \
+                and not argv[i + 1].startswith("-"):
+            raw = argv[i + 1]
+            try:
+                target = int(raw, 0)
+            except ValueError:
+                try:
+                    target = int(raw, 16)
+                except ValueError:
+                    target = None
+            i += 2
+        elif a == "--resident":
+            resident = True
+            i += 1
+        else:
+            i += 1
+    return target, resident
+
+
+_LOCK_FD = None
+
+
+def take_lock():
+    """One resident instance only: a second spawn would double ~90 windows
+    and both would read the FIFO.
+
+    Uses flock, not the pid in the file: the old check trusted any live pid,
+    so a recycled pid from an unrelated process made every new keyboard exit
+    as "second instance" until reboot.  flock cannot be fooled that way - the
+    kernel drops it when the owner dies.  The pid is still written because
+    rg40xxv-kbd-toggle reads it as a cheap liveness answer.
+    """
+    global _LOCK_FD
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (IOError, OSError):
+        os.close(fd)
+        return False
+    # We own the lock; anything left in the file is stale.  Truncate only now
+    # so a losing instance can never wipe the live owner's pid.
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    _LOCK_FD = fd        # kept open for the process lifetime: holds the lock
+    return True
+
+
+def main():
+    target, resident = parse_args(sys.argv[1:])
+    if not take_lock():
+        log("second instance exits: pid %d holds %s"
+            % (os.getpid(), LOCK))
+        return
+    osk = OSK(target)
+    osk.hidden = resident           # --resident parks; open forms show
+    osk.build()
+    osk.draw_static()
+    osk.draw_all_keys()
+    osk.ctl_setup()
+    osk.run()
+    # The lock is the flock on _LOCK_FD, released by the kernel at exit.
+    # Do not unlink LOCK: the next instance must lock the same inode, and a
+    # stale pid in the file is harmless - take_lock() no longer trusts it.
+
+
+if __name__ == "__main__":
+    main()

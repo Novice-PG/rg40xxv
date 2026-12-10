@@ -1,0 +1,959 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-netinfo — WiFi/蓝牙 状态查询 + 交互连接 GUI (A27 只读 → A39 交互)
+
+A39 交互 (2026-10-04) + A43 nmtui 风格重做 (2026-10-04):
+  ↑↓ 选择行 (整行浅蓝填充高亮, 5s 自动刷新按稳定键保持选中),
+  A/Enter 两段确认执行 (第一次=行尾"确认?"其余行变灰, 3s 超时, 再按执行),
+  加密且未存档的 WiFi 先弹密码框 (底部 Entry, OSK 直打) → Enter → 转确认;
+  执行结果 (rc/stderr 真实错误) 显示在状态行; Esc 分层
+  (取消密码框/解除确认 → 再按关窗)。
+  A43: 指令清零——去掉 R/PgUp/PgDn 提示与绑定 (设备没有这些键, 用户点名);
+  刷新改为列表内可选行"刷新" (nmcli --rescan yes, 异步执行);
+  选中高亮 = 整行浅蓝填充 (day #c8d9ef / night #33507a, 与 power 聚焦同款)。
+  动作: WiFi 存档网 nmcli connection up id / 开放网 nmcli device wifi connect
+        (加密新网加 password); 蓝牙 bluetoothctl connect/disconnect/pair;
+        伪行"扫描新设备"= bluetoothctl --timeout 10 scan on
+        (裸 scan on 在 stdin 非 tty 时立即退出、发现根本没开——A116)。
+  权限 (2026-10-04 真实通道实测): anbernic∈sudo+netdev → NM JS rules 授权
+  settings.modify.system/wifi.share = YES; bluez D-Bus default 全放行不走 polkit。
+  **不自主实测真连接** (切网=断 ssh), 由用户真实使用收尾。
+
+状态查询 (A27 保留):
+  WiFi  nmcli -t -f ACTIVE,SSID,SIGNAL,SECURITY,CHAN,FREQ device wifi list
+        --rescan no + ip -4 addr show dev wlan0
+  蓝牙  bluetoothctl show + devices Paired + devices (发现列表), 10s 缓存
+刷新: 启动即取 + 每 5s 自动 + 列表内"刷新"行手动 (A43); 密码框/确认态中暂停自动刷新。
+风格: 与 OSK/亮度/电源应用同款昼夜配色 (~/.config/rg40xxv/theme), 等宽居中。
+窗口自浮动 i3-msg [title=...] (不改 i3 config、不 reload)。
+"""
+import os
+import fcntl
+import stat
+import sys
+
+# ------------------------------------------- A40② 常驻唤醒 (osk 族同款)
+# 快路径只吃上面三个标准库, 必须先于 subprocess/threading/gi 等重件 ——
+# 双击→唤醒不付 ~1.7s 全家硬成本 (A40 一期实测 netinfo 热 1.7s/冷 3s)。
+RESIDENT_FIFO = "/tmp/rg40xxv-netinfo.ctl"
+RESIDENT_LOCK = "/tmp/rg40xxv-netinfo.lock"
+
+
+def _resident_alive():
+    """True only when a process still owns the resident lock.
+
+    Never trust the pid stored in the file: after a crash the number is
+    quickly recycled by an unrelated process, and `kill(pid, 0)` then says
+    "alive" forever.  The launcher would write to a FIFO nobody reads and
+    exit, so clicking 连接状态 did nothing until reboot.  flock is tied to
+    the open file description and drops when the owner dies, so a lock we
+    cannot take means a real live resident.
+    """
+    try:
+        fd = os.open(RESIDENT_LOCK, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True                 # someone holds it: really alive
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _maybe_wake():
+    """A40② 快路径: 常驻在位 → FIFO 写 'show' 即退 (~50ms 量级)。
+
+    --resident = 会话预热自身, 不拦; --show = 显式唤醒(给调用方); 无参
+    双击且常驻在位同样唤醒。任何失败 (FIFO 无读者 ENXIO / 常驻刚死)
+    都落回完整冷启 —— 冷启会 take_lock 自愈成新常驻。
+    """
+    argv = sys.argv[1:]
+    if "--resident" in argv:
+        return
+    if "--show" not in argv and not _resident_alive():
+        return
+    try:
+        fd = os.open(RESIDENT_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"show\n")
+    finally:
+        os.close(fd)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    _maybe_wake()
+
+import html  # noqa: E402  (early-exit 之后才付这些重 import 的钱)
+import re
+import subprocess
+import threading
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rg40xxv_gtklib import THEMES as _THEMES  # noqa: E402  (A45④ 共享骨架)
+from rg40xxv_gtklib import build_css, float_via_i3, prep_float, read_theme  # noqa: E402
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+WIN_TITLE = "连接状态"
+WLAN = "wlan0"
+REFRESH_SECS = 5       # 自动刷新周期
+BT_CACHE_SECS = 10     # 蓝牙查询缓存(慢且变化少)
+NEARBY_MAX = 8         # 周边 WiFi 显示条数
+ARM_SECS = 3           # 两段确认武装超时 (A35 同款)
+SCAN_SECS = 10         # BT 扫描时长
+
+# A45④: 族公共配色 + netinfo 特例 —— day 的 entry 底色比族款深一档
+# (#dbd6c8 vs #e6e2d8, 密码框保持原视觉), night 与族款一致。
+THEMES = {k: dict(v) for k, v in _THEMES.items()}
+THEMES["day"]["hilite"] = "#dbd6c8"
+
+SEL_COLS = 72   # A43 选中行填充宽度 (半角列; 13px 等宽 ≈6.5px/列 ≈468px, 不折行)
+
+CSS = """
+window { background-color: %(bg)s; }
+window label.title {
+  color: %(fg)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 16px; font-weight: bold; letter-spacing: 6px;
+}
+window label.status {
+  color: %(accent)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 12px; font-weight: bold;
+}
+window label.hint {
+  color: %(sub)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 11px;
+}
+window entry {
+  background-color: %(hilite)s; color: %(fg)s; caret-color: %(accent)s;
+  border: 1px solid %(border)s; border-radius: 4px;
+  font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 13px;
+}
+window entry selection { background-color: %(accent)s; color: %(bg)s; }
+scrollbar trough { background: %(bg)s; }
+scrollbar slider { background: %(sub)s; min-width: 6px; border-radius: 3px; }
+textview, textview text {
+  background: %(bg)s; color: %(fg)s;
+  font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 13px;
+}
+textview borders { border: 1px solid %(border)s; }
+"""
+
+
+_LOCK_FD = None    # kept open for the process lifetime: this holds the flock
+
+
+def take_lock():
+    """A40② 常驻单实例 (osk 同族): 二开正常被 _maybe_wake 拦, 此处兜底.
+
+    flock, not the pid in the file: a recycled live pid used to make every
+    new instance exit as a "second instance" until reboot.  The kernel drops
+    the lock when the owner dies, so a crash never leaves a stale lock; the
+    pid is still written because other tools read it as a cheap hint.
+    """
+    global _LOCK_FD
+    try:
+        fd = os.open(RESIDENT_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    # Own the lock now; anything in the file is stale.  Truncate only after,
+    # so a losing instance can never wipe the live owner's pid.
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    _LOCK_FD = fd
+    return True
+
+
+def fifo_setup():
+    """建/校正 FIFO, 读端非阻塞打开 (无写者时 open 也成功)。"""
+    try:
+        if not stat.S_ISFIFO(os.stat(RESIDENT_FIFO).st_mode):
+            os.unlink(RESIDENT_FIFO)
+    except OSError:
+        pass
+    try:
+        os.mkfifo(RESIDENT_FIFO)
+    except OSError:
+        pass
+    return os.open(RESIDENT_FIFO, os.O_RDONLY | os.O_NONBLOCK)
+
+
+def run(cmd, timeout=6):
+    """子进程取输出; 失败返回 '' (查询类, 失败显示空段即可)。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def run_rc(cmd, timeout=25):
+    """动作类: 返回 (rc, 最后一行反馈) —— 真实错误必须上屏 (B13 教训)。"""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "执行超时"
+    except OSError as e:
+        return 127, str(e)
+    text = (r.stderr or "").strip() or (r.stdout or "").strip()
+    last = text.splitlines()[-1] if text else ""
+    return r.returncode, last
+
+
+def _split_terse(line):
+    """nmcli -t 转义冒号拆列 ('\\:' 不拆)。"""
+    return [p.replace("\\:", ":").replace("\\\\", "\\")
+            for p in re.split(r"(?<!\\):", line)]
+
+
+def nmcli_wifi_rows():
+    """ACTIVE,SSID,SIGNAL,SECURITY,CHAN,FREQ -> [(active,ssid,signal,...)]。"""
+    out = run(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY,CHAN,FREQ",
+               "device", "wifi", "list", "--rescan", "no"], timeout=8)
+    rows = []
+    for line in out.splitlines():
+        parts = _split_terse(line)
+        if len(parts) < 6:
+            continue
+        active, ssid, signal, sec, chan, freq = parts[:6]
+        rows.append((active == "yes", ssid, signal, sec, chan, freq))
+    return rows
+
+
+def saved_wifi_ssids():
+    """已存档 WiFi 连接的 SSID 集合 (profile 名默认=SSID)。"""
+    out = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"])
+    s = set()
+    for line in out.splitlines():
+        parts = _split_terse(line)
+        if len(parts) >= 2 and parts[1] == "802-11-wireless":
+            s.add(parts[0])
+    return s
+
+
+def wlan_ip():
+    out = run(["ip", "-4", "addr", "show", "dev", WLAN])
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+    return m.group(1) if m else ""
+
+
+_bt_cache = {"t": 0.0, "data": None}
+
+
+def bluetooth_info():
+    """(powered, address, alias, [(name,addr,conn)…], [(name,addr)…]) —— 10s 缓存。
+    第4项=已配对; 第5项=全部已发现设备(含未配对, 供配对候选)。"""
+    now = time.time()
+    if _bt_cache["data"] is not None and now - _bt_cache["t"] < BT_CACHE_SECS:
+        return _bt_cache["data"]
+    show = run(["bluetoothctl", "show"], timeout=6)
+    addr = ali = ""
+    powered = "no"
+    for line in show.splitlines():
+        line = line.strip()
+        # 地址在首行 "Controller AA:BB:CC:DD:EE:FF (public)" (无 Address: 字段)
+        m = re.match(r"Controller\s+([0-9A-Fa-f:]{17})", line)
+        if m:
+            addr = m.group(1)
+        elif line.startswith("Alias:"):
+            ali = line.split(":", 1)[1].strip()
+        elif line.startswith("Powered:"):
+            powered = line.split(":", 1)[1].strip()
+
+    def parse_devices(spec):
+        out = run(["bluetoothctl", "devices"] + spec, timeout=6)
+        res = []
+        for line in out.splitlines():
+            m = re.match(r"Device\s+(\S+)\s+(.*)", line.strip())
+            if m:
+                res.append((m.group(2) or m.group(1), m.group(1)))
+        return res
+
+    paired_entries = parse_devices(["Paired"])   # 只查一次 (原先查了两遍)
+    paired_addrs = {a for _, a in paired_entries}
+    paired = []
+    for name, d_addr in paired_entries:
+        info = run(["bluetoothctl", "info", d_addr], timeout=6)
+        paired.append((name, d_addr, "Connected: yes" in info))
+    unpaired = [(n, a) for n, a in parse_devices([]) if a not in paired_addrs]
+    data = (powered == "yes", addr, ali, paired, unpaired)
+    _bt_cache.update(t=now, data=data)
+    return data
+
+
+def esc(s):
+    return html.escape(s, quote=False)
+
+
+def band_of(freq):
+    """'5G' / '2.4G' from an nmcli FREQ value; '' when it isn't a number."""
+    m = re.match(r"(\d+)", freq or "")
+    if not m:
+        return ""
+    return "5G" if int(m.group(1)) >= 5000 else "2.4G"
+
+
+def freq_label(freq):
+    b = band_of(freq)
+    if not b:
+        return freq
+    return b + " " + freq.replace(" MHz", "")
+
+
+def _wifi_score(row):
+    try:
+        return int(row[2])
+    except (ValueError, TypeError):
+        return -1
+
+
+def merged_wifi(wifi):
+    """A49: 2.4G 与 5G 的同一个 SSID 是**同一个网络** → 只显示一行.
+
+    代表行 = 已连接的那个 BSSID (设备真正在用的信号/频段, 否则会把 5G 的
+    强信号标在"当前"上); 未连接则取该 SSID 下最强的 BSSID.
+    行尾标签: 两个频段都听到时给 "2.4G/5G" (正好和单频 "5G 5200" 等宽),
+    只听到一个频段时沿用 freq_label (保留具体频率).
+    返回 (active, ssid, signal, sec, chan, freq, label).
+    """
+    groups = {}
+    for row in wifi:
+        if row[1]:
+            groups.setdefault(row[1], []).append(row)
+    out = []
+    for ssid, rows in groups.items():
+        pick = next((r for r in rows if r[0]), None)
+        if pick is None:
+            pick = max(rows, key=_wifi_score)
+        bands, seen = [], set()
+        for r in rows:
+            b = band_of(r[5])
+            if b and b not in seen:
+                seen.add(b)
+                bands.append(b)
+        # 频段顺序固定读作 2.4G/5G —— 否则会随 nmcli 的返回顺序在 5G/2.4G
+        # 之间来回跳, 同一个网络的标签每次刷新都变.
+        label = ("/".join(sorted(bands, key=lambda b: (b != "2.4G", b)))
+                 if len(bands) > 1 else freq_label(pick[5]))
+        out.append((any(r[0] for r in rows), ssid, pick[2], pick[3],
+                    pick[4], pick[5], label))
+    return out
+
+
+class NetInfoWindow(Gtk.ApplicationWindow):
+    # ---- 行模型: 每个可见行一条 (kind, payload) ----
+    # kind: static/header 不可选 | wifi | bt | btscan
+    def __init__(self, app):
+        super().__init__(application=app, title=WIN_TITLE)
+        self.set_default_size(600, 440)
+        self.set_resizable(True)
+        prep_float(self)   # i3 floats on first map: no full-screen -> shrink flash
+
+        self.rows = []        # [(kind, payload)] 与可见行一一对应
+        self.sel = -1         # 当前选中行下标 (rows 内, 必可选)
+        self.sel_key = None   # 选中项稳定键 (刷新后找回)
+        self.armed = -1       # 两段确认武装中的行下标
+        self.armed_key = None # 武装行的稳定键 (刷新重排后按它找回, A110)
+        self.pending = None   # 武装期冻结的 (cmd, desc)
+        self._arm_src = 0     # 武装超时 source id
+        self.entry_mode = None  # {'ssid':…,'sec':…} 密码框激活
+        self.status = ""      # 状态行 (动作结果/上下文提示)
+        self._scan_src = 0
+        self._rescanning = False   # A43 手动刷新防重入
+        self._refreshing = False
+        # A125: keep the provider so a day/night switch can be applied to a
+        # RESIDENT window.  A second provider at the same priority would
+        # leave the old window/entry/scrollbar colours in the cascade while
+        # refresh() already renders markup in the new palette.
+        self._theme, self._css = build_css(CSS, themes=THEMES)
+        self._t = THEMES[self._theme]   # 每次 refresh 时按 theme 文件刷新
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root.set_border_width(10)
+        self.add(root)
+
+        title = Gtk.Label(label=WIN_TITLE)
+        title.get_style_context().add_class("title")
+        root.pack_start(title, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        root.pack_start(scroll, True, True, 0)
+
+        self.tv = Gtk.TextView()
+        self.tv.set_editable(False)
+        self.tv.set_cursor_visible(False)
+        self.tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.tv.set_left_margin(6)
+        self.tv.set_top_margin(6)
+        self.tv.set_monospace(True)
+        scroll.add(self.tv)
+        self.buf = self.tv.get_buffer()
+
+        # A39 密码框 (默认隐藏; 加密未存档网络选中执行时弹出)
+        self.entry = Gtk.Entry()
+        self.entry.set_placeholder_text("WiFi 密码 (Enter=下一步  Esc=取消)")
+        self.entry.set_visibility(True)   # 可见便于 OSK 打字核对
+        self.entry.set_no_show_all(True)
+        root.pack_start(self.entry, False, False, 0)
+        self.entry.connect("activate", self.on_entry_submit)
+        self.entry.connect("key-press-event", self.on_entry_key)
+
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.get_style_context().add_class("status")
+        self.status_lbl.set_xalign(0)
+        root.pack_start(self.status_lbl, False, False, 0)
+
+        hint = Gtk.Label(
+            label="↑↓ 选择   A/Enter 确认   Esc 取消/关")
+        hint.get_style_context().add_class("hint")
+        root.pack_start(hint, False, False, 0)
+
+        self._tv = scroll
+        self.connect("key-press-event", self.on_key)
+        self.connect("delete-event", self.on_delete)   # A40②: 关闭=藏
+        self.connect("destroy", lambda *_: app.quit())
+
+        # A40: 首刷后置——窗口先出, 数据在首个 idle 回填 (双击→首窗省 ~0.5s)
+        self.status = "加载中…"
+        GLib.idle_add(self._initial_refresh)
+        self.tv.grab_focus()
+        GLib.timeout_add_seconds(REFRESH_SECS, self.auto_refresh)
+        float_via_i3(WIN_TITLE)
+
+    def _initial_refresh(self):
+        self.refresh()
+        if self.status == "加载中…":
+            # A43: 数据回来后清掉占位状态 (A40 首刷后置遗留, 之前没人清)
+            self.status = ""
+        if self.sel_key is not None and self.sel >= 0:
+            # 首轮 build 时选中键尚不存在 → 再渲染一次让高亮上屏
+            self.refresh()
+        return False
+
+    # ---------------- 状态行 (赋值即上屏) ----------------
+    @property
+    def status(self):
+        return self._status
+
+    @status.setter
+    def status(self, text):
+        # 单一来源: 改 status 就刷新 label (status_lbl 未建时只存值);
+        # 消灭散落各处的 self.status + set_text 双写 (A45-1)。
+        self._status = text
+        lbl = getattr(self, "status_lbl", None)
+        if lbl is not None:
+            lbl.set_text(text)
+
+    # ---------------- 渲染 ----------------
+    def _style(self, text, mode):
+        """mode: normal/active/sel/armed/dim"""
+        t = self._t
+        if mode == "active":
+            return ('<span foreground="%s" weight="bold">%s</span>'
+                    % (t["accent"], esc(text)))
+        if mode == "sel":
+            # A43: nmtui 风格整行浅蓝填充 (按显示宽度补齐, CJK 算 2 列)
+            w = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1
+                    for c in text)
+            pad = max(0, SEL_COLS - w)
+            return ('<span background="%s" foreground="%s" weight="bold">%s%s</span>'
+                    % (t["selfocus"], t["fg"], esc(text), " " * pad))
+        if mode == "armed":
+            return ('<span background="%s" foreground="%s" weight="bold">'
+                    '%s  确认?</span>'
+                    % (t["accent"], t["bg"], esc(text)))
+        if mode == "dim":
+            return '<span foreground="%s">%s</span>' % (t["sub"], esc(text))
+        return esc(text)
+
+    def _key_of(self, kind, payload):
+        if kind == "wifi":
+            # A49: 同名双频已合并成一行 → ssid 即唯一键。带 chan 的旧写法
+            # (A43⑤) 会让"当前/最强 BSSID 换频段"时键变掉、选中态丢;
+            # 合并后 ssid 本身已唯一, 不会再撞键.
+            return "wifi:" + payload[0]
+        if kind == "bt":
+            return "bt:" + payload[1]
+        return kind
+
+    def build_markup(self):
+        t = self._t
+        acc, sub = t["accent"], t["sub"]
+        L, rows = [], []
+
+        def add(text, kind="static", payload=None, mode="normal"):
+            L.append(self._style(text, mode) if mode != "normal" else esc(text))
+            rows.append((kind, payload))
+
+        def head(text):
+            L.append('<span foreground="%s" weight="bold">── %s ──</span>'
+                     % (acc, esc(text)))
+            rows.append(("static", None))
+
+        def sub_line(text):
+            L.append('<span foreground="%s">%s</span>' % (sub, esc(text)))
+            rows.append(("static", None))
+
+        def sel_mode(kind, payload):
+            key = self._key_of(kind, payload)
+            if self.armed_key is not None:
+                return "armed" if key == self.armed_key else "dim"
+            if self.sel_key == key:
+                return "sel"
+            return "normal"
+
+        head("WiFi")
+        wifi = nmcli_wifi_rows()
+        cur = [r for r in wifi if r[0]]
+        if cur:
+            _, ssid, signal, sec, chan, freq = cur[0]
+            L.append('<span foreground="%s" weight="bold">● %s   %s%%   %s   ch%s</span>'
+                     % (acc, esc(ssid), esc(signal), esc(freq_label(freq)), esc(chan)))
+            rows.append(("static", None))
+            add("  IP %s   %s" % (wlan_ip() or "?", sec))
+        else:
+            L.append('<span foreground="%s">● 未连接</span>' % acc)
+            rows.append(("static", None))
+            sub_line("IP: -")
+
+        head("附近")
+        # A49: 按 SSID 合并 (merged_wifi) —— 以前按 (ssid, chan) 去重, 同名
+        # 双频就还是两行, 正是用户报的"5G 2.4G 是同一个网络不该分别显示".
+        n = 0
+        for active, ssid, signal, sec, chan, freq, label in merged_wifi(wifi):
+            if n >= NEARBY_MAX:
+                break
+            n += 1
+            if active:
+                add("%-25s %3s%%  %s  当前" % (ssid[:24], signal, label),
+                    mode=("dim" if self.armed >= 0 else "active"))
+                continue
+            lock = "" if sec in ("", "--") else "  加密"
+            line = "%-24s %3s%%  %s%s" % (ssid[:24], signal, label, lock)
+            payload = (ssid, signal, sec, chan, freq)
+            add(line, kind="wifi", payload=payload,
+                mode=sel_mode("wifi", payload))
+        if n == 0:
+            sub_line("(扫不到其它网络)")
+        # A43: 刷新做成列表内可选行 (nmtui Rescan 同位——WiFi 列表末尾)
+        add("刷新", kind="wifirefresh", payload=None,
+            mode=sel_mode("wifirefresh", None))
+
+        head("蓝牙")
+        powered, addr, ali, paired, unpaired = bluetooth_info()
+        if powered:
+            L.append('<span foreground="%s" weight="bold">已开</span>  %s  %s'
+                     % (acc, esc(addr), esc(ali)))
+        else:
+            L.append('<span foreground="%s" weight="bold">已关</span>  %s'
+                     % (sub, esc(addr)))
+        rows.append(("static", None))
+        for name, d_addr, conn in paired:
+            mark = "● 已连接" if conn else "○ 已配对"
+            payload = (name, d_addr, conn)
+            add("  %s  %s" % (mark, name), kind="bt", payload=payload,
+                mode=sel_mode("bt", payload))
+        if not paired:
+            sub_line("  已配对设备: 无")
+        for name, d_addr in unpaired[:4]:
+            payload = (name, d_addr, None)
+            add("  ○ 未配对  %s" % name[:26], kind="bt", payload=payload,
+                mode=sel_mode("bt", payload))
+        scan_text = ("  扫描新设备 (%ss)" % SCAN_SECS) if not self._scan_src \
+            else "  扫描中…"
+        add(scan_text, kind="btscan", payload=None,
+            mode=sel_mode("btscan", None))
+
+        return "\n".join(L), rows
+
+    def refresh(self):
+        if self._refreshing:
+            return
+        self._refreshing = True
+        try:
+            theme = read_theme()
+            if theme != self._theme:
+                # A125: resident window across 07:00/19:00 - reload the SAME
+                # provider so the background/entry/scrollbar follow the
+                # palette the markup is already using.
+                self._theme, _ = build_css(CSS, self._css, THEMES)
+            self._t = THEMES[self._theme]
+            # 保留滚动位置: set_markup 会把 buffer 重置到顶
+            adj = self.tv.get_parent().get_vadjustment()
+            keep = adj.get_value()
+            old_key = self.sel_key
+            markup, self.rows = self.build_markup()
+            # 找回选中 (按稳定键), 没有就钳位到最近可选行
+            self.sel = -1
+            if old_key is not None:
+                for i, (kind, payload) in enumerate(self.rows):
+                    if kind != "static" and self._key_of(kind, payload) == old_key:
+                        self.sel = i
+                        break
+            if self.sel < 0:
+                for i, (kind, _) in enumerate(self.rows):
+                    if kind != "static":
+                        self.sel = i
+                        break
+            if self.sel >= 0:
+                self.sel_key = self._key_of(*self.rows[self.sel])
+            else:
+                self.sel_key = None
+            # A110: 武装行按稳定键找回 —— 刷新会按信号重排, 旧代码只存下标,
+            # 重排后 self.armed 与 self.sel 失配, 用户看到的"确认?"行按 A 无效.
+            if self.armed_key is not None:
+                self.armed = -1
+                for i, (kind, payload) in enumerate(self.rows):
+                    if kind != "static" and \
+                            self._key_of(kind, payload) == self.armed_key:
+                        self.armed = i
+                        break
+                if self.armed < 0:
+                    self.disarm()   # 目标行消失: 撤销武装, 不误执行旧命令
+            self.buf.set_text("", 0)
+            it = self.buf.get_end_iter()
+            try:
+                self.buf.insert_markup(it, markup, -1)
+            except GLib.Error:
+                # 标记串万一非法则降级纯文本 (宁可丢样式不能崩)
+                it = self.buf.get_end_iter()
+                self.buf.insert(it, markup)
+            adj.set_value(min(keep, adj.get_upper() - adj.get_page_size()))
+        finally:
+            self._refreshing = False
+
+    def auto_refresh(self):
+        if self.entry_mode is None and self.get_visible():
+            # A40②: park(hidden) 期间不空刷 —— 数据在下次唤醒时回填
+            self.refresh()
+        return True  # 继续定时
+
+    def on_delete(self, *_a):
+        self.hide()                 # A40② close is a move, not a death
+        return True                 # 阻止销毁, 进程留驻待下一次唤醒
+
+    # ---------------- 选中与确认 ----------------
+    def move_sel(self, step):
+        if not self.rows:
+            return
+        i = self.sel if self.sel >= 0 else 0
+        while True:
+            i += step
+            if i < 0 or i >= len(self.rows):
+                return
+            if self.rows[i][0] != "static":
+                self.sel = i
+                self.sel_key = self._key_of(*self.rows[i])
+                if self.armed >= 0:
+                    self.disarm()   # 换行即解除 (A35 语义: 焦点变了就不算)
+                self.refresh()
+                self._scroll_sel()
+                return
+
+    def _scroll_sel(self):
+        """Scroll only when the selected line is actually off-screen.
+
+        A86: scroll_to_iter(..., within_margin=0.3) was called after every
+        Up/Down.  Because 0.3 keeps a 30% margin, GTK scrolled the *whole*
+        TextView (including the WiFi header/IP lines) on almost every key,
+        which the user reported as "the entire UI moves when I change the
+        selected WiFi".  Here the viewport stays still while the selection
+        is visible; it scrolls only when the next row would be clipped.
+        """
+        if self.sel < 0:
+            return
+        it = self.buf.get_iter_at_line(self.sel)
+        rect = self.tv.get_iter_location(it)
+        vis = self.tv.get_visible_rect()
+        if rect.y < vis.y or rect.y + rect.height > vis.y + vis.height:
+            self.tv.scroll_to_iter(it, 0.0, False, 0, 0)
+
+    def disarm(self, reason=""):
+        if self._arm_src:
+            GLib.source_remove(self._arm_src)
+            self._arm_src = 0
+        self.armed = -1
+        self.armed_key = None
+        self.pending = None
+        # A110: 取消/超时/换行都要清掉"按 A 确认…"提示, 否则状态行残留.
+        self.status = ""
+
+    def _arm_timeout(self):
+        if self.armed >= 0:
+            self.disarm("timeout")
+            self.refresh()
+        self._arm_src = 0
+        return False
+
+    def arm(self, idx, cmd, desc):
+        self.armed = idx
+        self.armed_key = self._key_of(*self.rows[idx])
+        self.pending = (cmd, desc)
+        self.status = "按 A 确认: %s (3s 超时)" % desc
+        self._arm_src = GLib.timeout_add_seconds(ARM_SECS, self._arm_timeout)
+        self.refresh()
+
+    def execute(self):
+        cmd, desc = self.pending
+        self.disarm()
+        self.status = "执行中: %s …" % desc
+        self.refresh()
+        # 异步执行 (nmcli connect/pair 可达 25s, 同步会冻 UI — A39 实测教训)
+        def worker():
+            rc, last = run_rc(cmd)
+
+            def done():
+                if rc == 0:
+                    self.status = "✓ %s 成功" % desc
+                else:
+                    self.status = "\u00d7 %s 失败: %s" % (
+                        desc, last or ("rc=%d" % rc))
+                _bt_cache["t"] = 0.0
+                self.refresh()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- 动作构建 ----------------
+    def act(self):
+        if self.entry_mode is not None:
+            return
+        if self.armed_key is not None:
+            # A110: 用稳定键比较, 不再用下标 (刷新重排会错位)
+            if self.sel_key == self.armed_key and self.pending:
+                self.execute()
+            return
+        if self.sel < 0 or self.sel >= len(self.rows):
+            return
+        kind, payload = self.rows[self.sel]
+
+        if kind == "wifi":
+            ssid, signal, sec, chan, freq = payload
+            saved = saved_wifi_ssids()
+            if ssid in saved:
+                cmd = ["nmcli", "connection", "up", "id", ssid]
+                self.arm(self.sel, cmd, "连接 %s" % ssid)
+            elif sec in ("", "--"):
+                cmd = ["nmcli", "device", "wifi", "connect", ssid]
+                self.arm(self.sel, cmd, "连接 %s" % ssid)
+            else:
+                self.open_entry(ssid, sec)
+        elif kind == "bt":
+            name, d_addr, conn = payload
+            if conn is True:
+                desc = "断开 %s" % name
+                self.arm(self.sel, ["bluetoothctl", "disconnect", d_addr], desc)
+            elif conn is False:
+                desc = "连接 %s" % name
+                self.arm(self.sel, ["bluetoothctl", "connect", d_addr], desc)
+            else:
+                desc = "配对 %s" % name
+                self.arm(self.sel, ["bluetoothctl", "pair", d_addr], desc)
+        elif kind == "btscan":
+            self.start_scan()
+        elif kind == "wifirefresh":
+            self.manual_rescan()
+
+    # ---------------- 密码框 ----------------
+    def open_entry(self, ssid, sec):
+        self.entry_mode = {"ssid": ssid, "sec": sec}
+        self.entry.set_text("")
+        self.entry.show()
+        self.status = "输入密码: %s (Enter=下一步  Esc=取消)" % ssid
+        self.entry.grab_focus()
+
+    def close_entry(self, restore_focus=True):
+        self.entry.hide()
+        self.entry.set_text("")
+        self.entry_mode = None
+        self.status = ""
+        if restore_focus:
+            self.tv.grab_focus()
+
+    def on_entry_submit(self, _e):
+        if self.entry_mode is None:
+            return
+        pw = self.entry.get_text()
+        if not pw:
+            self.status = "\u00d7 密码为空"
+            return
+        ssid = self.entry_mode["ssid"]
+        cmd = ["nmcli", "device", "wifi", "connect", ssid, "password", pw]
+        idx = self.sel
+        self.close_entry()
+        if idx >= 0:
+            self.arm(idx, cmd, "连接 %s" % ssid)
+
+    def on_entry_key(self, _w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.close_entry()
+            return True
+        return False
+
+    # ---------------- A43 WiFi 刷新 (列表内"刷新"行) ----------------
+    def manual_rescan(self):
+        """nmcli --rescan yes 重扫 (2~4s, 异步不冻 UI), 完成后回列表。"""
+        if self._rescanning:
+            return
+        self._rescanning = True
+        self.status = "刷新中…"
+        self.refresh()
+
+        def worker():
+            run(["nmcli", "device", "wifi", "list", "--rescan", "yes"],
+                timeout=15)
+
+            def done():
+                self._rescanning = False
+                self.status = ""
+                self.refresh()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- BT 扫描 ----------------
+    def start_scan(self):
+        if self._scan_src:
+            return
+        # `bluetoothctl scan on` WITHOUT --timeout is a no-op when stdin is a
+        # pipe: measured on bluez 5.82 it prints "SetDiscoveryFilter success",
+        # exits rc=0, and `bluetoothctl show` then reports "Discovering: no" -
+        # discovery never ran, so the scan always came back empty and a new
+        # device could not be found/paird.  `--timeout N scan on` keeps the
+        # controller discovering for exactly N seconds and stops it when the
+        # client exits; it blocks for those N seconds, hence the worker thread.
+        self._scan_src = 1                 # truthy flag, not a GLib source id
+        self.status = "扫描中… (%ss 后自动结束)" % SCAN_SECS
+        self.refresh()
+
+        def worker():
+            rc, last = run_rc(
+                ["bluetoothctl", "--timeout", str(SCAN_SECS), "scan", "on"],
+                timeout=SCAN_SECS + 8)
+
+            def done():
+                self._scan_src = 0
+                _bt_cache["t"] = 0.0       # re-read the device cache now
+                if rc == 0:
+                    self.status = "扫描完成"
+                else:
+                    self.status = "\u00d7 扫描失败: %s" % (
+                        last or ("rc=%d" % rc))
+                self.refresh()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- 按键 ----------------
+    def on_key(self, _w, event):
+        key = event.keyval
+        if key == Gdk.KEY_Escape:
+            if self.entry_mode is not None:
+                self.close_entry()
+                return True
+            if self.armed >= 0:
+                self.disarm()
+                self.refresh()
+                return True
+            self.hide()             # A40② Esc=藏, 不退出 (entry/disarm 分层不变)
+            return True
+        if self.entry_mode is not None:
+            return False   # 其余交给密码框
+        if key == Gdk.KEY_Up:
+            self.move_sel(-1)
+            return True
+        if key == Gdk.KEY_Down:
+            self.move_sel(+1)
+            return True
+        # A43: PgUp/PgDn/R 绑定与提示一并移除 (设备没有这些键, 用户点名)
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.act()
+            return True
+        return False
+
+
+def main():
+    Gdk.set_program_class("Rg40xxvNetInfo")
+
+    resident = "--resident" in sys.argv[1:]   # A40② .xinitrc 预热形态
+
+    if not take_lock():
+        return 0                    # 已有常驻 (正常被 _maybe_wake 拦, 双保险)
+
+    app = Gtk.Application(application_id="org.rg40xxv.NetInfo")
+    state = {"win": None}
+
+    def _present():
+        """A40② 唤醒/激活共用: 先显示 (唤醒主诉求), 数据在首个 idle 回填
+        —— 与 A40 一期"首刷后置"同哲学, nmcli 往返不挡窗口出现。"""
+        win = state["win"]
+        if win is None:
+            return False
+        win.show_all()
+        win.present()
+        GLib.idle_add(win._initial_refresh)
+        float_via_i3(WIN_TITLE)     # park 期间首建的居中可能没赶上, 补一次
+        return False
+
+    def on_activate(a):
+        # 单实例: 二次启动把已有窗口提到前面 (A40②: 首启即建窗待命)
+        if state["win"] is None:
+            state["win"] = NetInfoWindow(a)
+            if not resident:
+                state["win"].show_all()   # 冷启照旧立刻显示; --resident 则 park
+        else:
+            _present()
+
+    def _poll_fifo():
+        """A40② FIFO 唤醒 (osk 族正统 timeout 轮询; PyGObject 无 unix_fd_add)。"""
+        try:
+            while True:
+                data = os.read(ctl_fd, 256)
+                if not data:
+                    break            # 全写端关闭的 EOF; 新写者来仍可再读
+                if b"show" in data:
+                    GLib.idle_add(_present)
+        except BlockingIOError:
+            pass
+        return True                  # SOURCE_CONTINUE
+
+    app.connect("activate", on_activate)
+    ctl_fd = fifo_setup()
+    GLib.timeout_add(100, _poll_fifo)
+    try:
+        app.run([sys.argv[0]])      # --resident 等只自己消费, 不下传 GApplication
+    finally:
+        # Do NOT unlink RESIDENT_LOCK: it is flocked, and unlinking a locked
+        # file lets the next instance create a new inode and start alongside
+        # this one.  The kernel releases the lock when we exit; a stale pid
+        # left in the file is harmless (nobody trusts it any more).
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

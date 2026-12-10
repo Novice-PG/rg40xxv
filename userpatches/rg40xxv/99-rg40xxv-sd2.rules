@@ -1,0 +1,4 @@
+# RG40XXV: mount the second SD slot's ROM partition read-only at /mnt/sd2.
+# The mount unit is normally pulled in at boot; this rule also handles the
+# card being inserted (or re-inserted) while the device is running.
+ACTION=="add|change", KERNEL=="mmcblk1p1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="mnt-sd2.mount"

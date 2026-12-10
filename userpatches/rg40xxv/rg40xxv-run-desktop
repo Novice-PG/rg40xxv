@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-run-desktop - handler for application/x-desktop (spec c fix).
+
+Why this exists
+---------------
+pcmanfm/libfm launches a ~/Desktop/*.desktop shortcut through GIO's
+"launch the default application for this content type" path.  On this
+image no .desktop file declares MimeType=application/x-desktop, so
+
+    Gio.AppInfo.launch_default_for_uri(uri)   ->
+        G_IO_ERROR_NOT_REGISTERED
+        "No application is registered as handling this file"
+
+GIO then gives up and libfm falls back to its "this text file looks like
+an executable script, what do you want to do with it?" dialog - i.e. every
+desktop shortcut asked the user a question instead of starting the app
+(real-device evidence, diag 70.21).  Registering a handler for the type
+makes launch_default_for_uri succeed, so the shortcut starts directly.
+
+Focus fix (problem 5)
+---------------------
+A window launched from the desktop icon sometimes mapped without taking
+X input focus: the d-pad then did nothing to it until the user clicked
+it with the mouse first (real-device report).  Fix: snapshot
+_NET_CLIENT_LIST before launch, poll ~2 s after it, and
+`xdotool windowactivate` every window id that appeared.  If nothing new
+appeared (singleton app such as firefox reusing its window), raise the
+existing window matching the entry's class instead.
+
+Usage (invoked by GIO, not by hand):
+    rg40xxv-run-desktop <file-or-uri> [more...]
+
+Exit status is 0 when at least one entry was launched.
+"""
+
+import os
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio
+
+
+def x_env():
+    env = dict(os.environ)
+    env.setdefault("DISPLAY", ":0")
+    if "XAUTHORITY" not in env:
+        env["XAUTHORITY"] = "/home/anbernic/.Xauthority"
+    return env
+
+
+def client_list():
+    """Window ids currently in _NET_CLIENT_LIST (empty list on failure)."""
+    try:
+        out = subprocess.run(
+            ["xprop", "-root", "_NET_CLIENT_LIST"],
+            capture_output=True, text=True, env=x_env(), timeout=3,
+        ).stdout
+    except Exception:
+        return []
+    # Format: _NET_CLIENT_LIST(WINDOW): window id # 0xe00003, 0x100000c
+    ids = []
+    for tok in out.replace(",", " ").split():
+        if tok.startswith("0x"):
+            try:
+                ids.append(int(tok, 16))
+            except ValueError:
+                pass
+    return ids
+
+
+def windowactivate(win_id):
+    try:
+        subprocess.run(
+            ["xdotool", "windowactivate", hex(win_id)],
+            capture_output=True, env=x_env(), timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def search_class(cls):
+    """Window ids whose WM_CLASS matches `cls` (xdotool, case-insensitive)."""
+    if not cls:
+        return []
+    try:
+        out = subprocess.run(
+            ["xdotool", "search", "--class", cls],
+            capture_output=True, text=True, env=x_env(), timeout=3,
+        ).stdout.split()
+    except Exception:
+        return []
+    ids = []
+    for tok in out:
+        try:
+            ids.append(int(tok, 0))
+        except ValueError:
+            pass
+    return ids
+
+
+def is_viewable(win_id):
+    """True when the window is actually mapped on screen."""
+    try:
+        out = subprocess.run(
+            ["xwininfo", "-id", hex(win_id)],
+            capture_output=True, text=True, env=x_env(), timeout=3,
+        ).stdout
+    except Exception:
+        return False
+    return "Map State: IsViewable" in out
+
+
+def focus_new(before, classes, timeout=15.0):
+    """Activate windows that appeared since `before`, else raise `classes`.
+
+    Runs in a forked child (the GIO handler must not block), so a generous
+    timeout is free - a cold firefox on this SoC maps its window after
+    ~6-7 s (measured), which a foreground 5 s poll missed.
+
+    One loop, two checks per round:
+      * a *viewable* new window in _NET_CLIENT_LIST -> activate the newest
+        one (firefox first maps a hidden helper window - activating that
+        is a no-op, so unmapped windows stay out of `seen` and are
+        re-checked next round);
+      * after a 1 s grace period, a viewable class match that existed
+        *before* launch -> singleton reuse (firefox already running,
+        double-click opens a tab instead of a window): raise it.
+    (A135) The deadline is measured on the MONOTONIC clock.  It used to be
+    wall time, so an NTP step forwards right after boot ended the 15s poll
+    on its first iteration - the new window mapped but was never activated
+    (d-pad dead until a mouse click, the exact bug this function exists to
+    fix).  A step backwards merely stalled activation for the jump size.
+    """
+    start = time.monotonic()
+    deadline = start + timeout
+    seen = set(before)                 # pre-launch windows are never "fresh"
+    while time.monotonic() < deadline:
+        now = client_list()
+        fresh_viewable = [w for w in now
+                          if w not in seen and is_viewable(w)]
+        if fresh_viewable:
+            # _NET_CLIENT_LIST is creation-ordered: last = newest.
+            windowactivate(fresh_viewable[-1])
+            return True
+        # Unmapped fresh windows stay out of `seen`: firefox first maps a
+        # hidden helper window (activating it would be a no-op), the real
+        # one follows - re-checked next round.
+        if time.monotonic() - start > 1.0:
+            # Singleton only: match a window that predates the launch (a
+            # brand-new window is handled by the `fresh` branch above, and
+            # activating an old sibling window would steal focus wrongly).
+            for cls in classes:
+                matches = [w for w in search_class(cls)
+                           if w in before and is_viewable(w)]
+                if matches:
+                    windowactivate(matches[-1])   # newest pre-existing
+                    return True
+        time.sleep(0.2)
+    return False
+
+
+def focus_new_background(before, classes):
+    """Re-invoke this script as a detached child to run focus_new.
+
+    Not os.fork(): GIO hands us a multi-threaded (GObject) process and the
+    stdlib warns fork() there can deadlock in the child.  A fresh python
+    process has none of that state.
+    """
+    argv = [
+        sys.executable, os.path.abspath(__file__), "--focus-child",
+        ",".join(hex(w) for w in before),
+        ",".join(c for c in classes if c),
+    ]
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,     # own session: survives our exit
+            env=x_env(),
+        )
+    except Exception:
+        focus_new(before, classes)      # degrade to blocking
+
+
+def path_of(arg):
+    if arg.startswith("file://"):
+        return Gio.File.new_for_uri(arg).get_path()
+    return arg
+
+
+def entry_classes(app, path):
+    """WM_CLASS guesses for the entry: StartupWMClass, then Exec basename."""
+    classes = []
+    wm = app.get_string("StartupWMClass")
+    if wm:
+        classes.append(wm)
+    exec_line = app.get_string("Exec") or ""
+    if exec_line:
+        base = exec_line.split()[0].split("/")[-1]
+        # firefox-esr -> also try "firefox"; strip trailing -esr/-bin etc.
+        classes.append(base)
+        for suffix in ("-esr", "-bin", "-gtk", "-qt5"):
+            if base.endswith(suffix):
+                classes.append(base[: -len(suffix)])
+    if not classes and path:
+        classes.append(os.path.basename(path).replace(".desktop", ""))
+    return classes
+
+
+def main(argv):
+    if len(argv) >= 3 and argv[1] == "--focus-child":
+        # Detached focus helper (see focus_new_background).
+        before = []
+        for tok in argv[2].split(","):
+            try:
+                before.append(int(tok, 16))
+            except ValueError:
+                pass
+        classes = argv[3].split(",") if len(argv) > 3 and argv[3] else []
+        focus_new(before, classes)
+        return 0
+
+    launched = 0
+    before = client_list()
+    classes = []
+    for arg in argv[1:]:
+        path = path_of(arg)
+        if not path:
+            continue
+        app = Gio.DesktopAppInfo.new_from_filename(path)
+        if app is None:
+            # Not a valid desktop entry: let GIO fall back rather than
+            # silently doing nothing.
+            continue
+        try:
+            if app.launch([], None):
+                launched += 1
+                classes.extend(entry_classes(app, path))
+        except Exception as exc:      # pragma: no cover - defensive
+            sys.stderr.write("rg40xxv-run-desktop: %s: %s\n" % (path, exc))
+    if launched:
+        focus_new_background(before, classes)
+    return 0 if launched else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

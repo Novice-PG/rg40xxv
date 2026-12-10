@@ -1,0 +1,414 @@
+#!/bin/sh
+# Toggle the on-screen keyboard. Called from inside the X session, so
+# DISPLAY is set.
+#
+# --- phase timings (A10) ---------------------------------------------------
+# Open was measured at 258ms end to end on hardware (2026-10-02) and this
+# log is what tells us where those milliseconds go: every checkpoint below
+# appends "epoch_ms phase=<name> dt=<ms since script start>".  One `date`
+# fork per checkpoint - a second one for a prettier timestamp would cost
+# as much as the thing being measured.
+_t0=$(date +%s%N)
+_mark() {
+	_n=$(date +%s%N)
+	echo "$((_n / 1000000)) phase=$1 dt=$(( (_n - _t0) / 1000 ))us" >>/tmp/rg40xxv-kbd-toggle.log
+}
+#
+# Trigger chain, all of it baked into the image:
+#   gamepad Menu(316) -> evdev KEY_F13 -> X keysym XF86Tools
+#     -> i3 "bindsym XF86Tools" -> /usr/local/bin/rg40xxv-kbd-toggle
+#   i3 also binds Mod4+k, and Mod4 is the gamepad Start(315) button.
+#
+# --- why xvkbd instead of matchbox-keyboard -------------------------------
+# matchbox-keyboard delivers keystrokes with XSendEvent(), which i3's
+# click-to-focus discards, so typed characters ended up in the OSK itself
+# rather than the target application. xvkbd 1.1+ uses the XTEST extension
+# by default, which injects at the server level into whatever window has
+# focus, so this is not a problem any more. (-xsendevent would opt back
+# into the broken behaviour; we do not pass it.)
+#
+# --- why -window is mandatory (measured on hardware, 2026-09-29) ----------
+# The original comment here claimed "no_focus [title=Keyboard]" meant
+# clicking the OSK never moves focus. That is only half true: no_focus
+# suppresses the focus change when the window is *mapped*, and nothing
+# else. Measured with xprop -root _NET_ACTIVE_WINDOW on a live system:
+#
+#   initial (xterm focused)          -> 0xa0000c  "anbernic@...: ~"
+#   after mapping the OSK            -> 0xa0000c  (no_focus works)
+#   after merely moving onto the OSK -> 0xc001e1  "xvkbd - Virtual Keyboard"
+#   after clicking a key             -> 0xc001e1  "xvkbd - Virtual Keyboard"
+#
+# i3 defaults to focus_follows_mouse, so merely crossing onto the OSK
+# handed it the focus, XTEST then typed into the OSK itself and the user
+# saw "typing does nothing". Focus follows mouse is now disabled in the
+# i3 config, but click-to-focus still applies, and no_focus cannot stop
+# that either.
+#
+# -window is the real fix: per the xvkbd(1) man page it names the window
+# "to set input focus", and xvkbd re-asserts XSetInputFocus() on it before
+# *every* keystroke. So no matter where i3 put the focus after a click,
+# the keys are injected into the application. -no-jump-pointer is what
+# keeps the gamepad-driven pointer sitting on the OSK while that happens
+# (without it xvkbd warps the pointer to the focus target on every key).
+#
+# The target is resolved once, when the OSK is opened. To type into a
+# different window, toggle the OSK off and on again after selecting it.
+#
+# -geometry gives the size; position comes from i3's "move position".
+# i3 must NOT run "resize set" on this window - forcing it made the old
+# matchbox-keyboard flicker between samples.
+#
+# FLAG is consumed by rg40xxv-gp2kb (root, no X access): while it exists
+# the mapper turns the d-pad from arrow keys into relative mouse motion,
+# which is what makes the OSK selectable without a pointer drag.
+FLAG=/tmp/rg40xxv-osk
+# Set while the forked retract (rg40xxv-osk-frame shrink) is still running.
+# It exists purely so a CLOSE landing inside the retract window cannot race
+# it: restore() unlinks the state file shrink() just wrote, shrink() then
+# moves the window anyway and the window is left stranded with no state to
+# restore from.  A close now spins on this file first - `[ -f ]` is a shell
+# builtin, so the common case (no retract in flight) still costs nothing.
+SHRINK_LOCK=/tmp/rg40xxv-osk.shrink.lock
+# The keyboard's own single-instance lock (take_lock() in rg40xxv-osk writes
+# the live owner's pid into it).  It doubles as the liveness answer, which
+# is what removes the pgrep from the key path below.
+OSK_LOCK=/tmp/rg40xxv-osk.lock
+
+# --- resident model (spec (l) "OSK 弹出卡顿") -------------------------------
+# The keyboard process is started once per session (.xinitrc runs
+# rg40xxv-osk --resident) and is NEVER killed on close: close only parks
+# its window below the panel.  Opening is then one ConfigureWindow (~2ms,
+# X kept the drawn pixmap) instead of the old cold start - python + PIL +
+# fonts + ~90 windows + full draw measured 659ms alone (P7), and with
+# focused 187 + shrink 399 that was the ~1000ms popup the user felt.
+#
+# Command channel is the FIFO /tmp/rg40xxv-osk.ctl: "show <window-id>" /
+# "hide".  open(O_WRONLY) on a FIFO without a reader blocks forever, so
+# every write goes through send_osk(): backgrounded, then reaped by the
+# 10ms poll below (the exit status of THAT subshell is what decides
+# success).
+# Returned 0 = a live resident consumed it; 1 = nothing is reading (dead
+# resident, xvkbd, hung python) -> kill and fall back to cold start.
+#
+# State is FLAG-based (open iff FLAG exists AND a keyboard pid lives), not
+# "pid alive" like before: a dead resident must not read as open, and a
+# stale FLAG left by a crash self-heals on the next press (FLAG + no pid
+# -> treated as closed -> reopen path respawns a fresh keyboard).
+
+# Guarded FIFO write; see send_osk() contract above.  The subshell's REAL
+# exit status is what decides success: a bare `return 0` after `wait` hid
+# open/printf failures completely (measured: a close's "hide" silently
+# vanished while the caller believed it landed) - a failed write must be
+# reported so the caller kills and falls back to cold start.
+send_osk() {
+	_scmd="$1"
+	# mkfifo BEFORE writing: `> path` on an ABSENT path makes a REGULAR
+	# FILE (open returns at once, bytes land in a dead inode, the caller
+	# sees st=0 success) - measured on hardware: the first close after a
+	# cold start swallowed 'hide' exactly that way.  Only an actual FIFO
+	# makes the O_WRONLY open block for a reader, which is the whole
+	# liveness contract of send_osk().  `[ -p ]` is a shell builtin, so
+	# the normal case (FIFO already there) costs no forks.
+	if [ ! -p /tmp/rg40xxv-osk.ctl ]; then
+		rm -f /tmp/rg40xxv-osk.ctl 2>/dev/null
+		mkfifo /tmp/rg40xxv-osk.ctl 2>/dev/null
+	fi
+	# If mkfifo failed (tmp full, /tmp not writable, path race), the write
+	# below would CREATE A REGULAR FILE and return 0 - the caller would
+	# believe a resident consumed the command while nothing ever read it.
+	# Refuse instead, so the caller takes its kill/cold-start fallback.
+	[ -p /tmp/rg40xxv-osk.ctl ] || return 1
+	( printf '%s\n' "$_scmd" > /tmp/rg40xxv-osk.ctl 2>/dev/null ) &
+	_sw=$!
+	# Guard ceiling 120x10ms = 1.2s (same total window as the old
+	# 24x50ms, deliberately kept: the resident needs ~900ms from spawn
+	# to ctl_setup, and a close landing inside that window used to lose
+	# the 200ms race, kill the booting keyboard and force cold start on
+	# every subsequent open (measured)).  Only "no reader at all" ever
+	# runs the clock out, and THAT is the case the kill below is for.
+	#
+	# The step is 10ms, not 50ms, because the happy path costs exactly
+	# one sleep: the subshell writes and exits, dash reaps it from the
+	# SIGCHLD handler, and the next `kill -0` fails.  Measured on
+	# hardware, that first sleep was 50ms of every single open (the
+	# log's n=1); at 10ms the same test reports n=1 at a tenth the
+	# cost, and the polling overhead only ever shows up when the write
+	# is genuinely stuck.
+	_sn=0
+	while kill -0 "$_sw" 2>/dev/null && [ "$_sn" -lt 120 ]; do
+		sleep 0.01 2>/dev/null || break
+		_sn=$((_sn + 1))
+	done
+	_blocked=0
+	if kill -0 "$_sw" 2>/dev/null; then
+		kill "$_sw" 2>/dev/null
+		_blocked=1
+	fi
+	wait "$_sw" 2>/dev/null
+	_st=$?
+	echo "$(date +%s.%N) send cmd='$_scmd' blocked=$_blocked st=$_st n=$_sn" >> /tmp/rg40xxv-kbd-toggle.log
+	if [ "$_blocked" = 1 ]; then
+		return 1
+	fi
+	[ "$_st" -eq 0 ]
+}
+
+# Start a fresh keyboard (first open of the session, or replace a dead/
+# hung one).  -window keeps the contract xvkbd had: the keyboard re-asserts
+# XSetInputFocus() on this window before *every* keystroke, so i3's
+# click-to-focus moving focus onto the OSK cannot divert the typing.
+# Without a resolved target it types into whatever has focus.
+spawn_osk() {
+	if [ -n "$TARGET" ]; then
+		/usr/local/bin/rg40xxv-osk -window "$TARGET" >>/tmp/rg40xxv-osk.err 2>&1 &
+	else
+		/usr/local/bin/rg40xxv-osk >>/tmp/rg40xxv-osk.err 2>&1 &
+	fi
+}
+
+# Who owns the keyboard?  Normally the lock file: `read` and `kill -0` are
+# shell builtins, so this branch forks nothing at all - where the pgrep it
+# replaces measured 50-62ms on this board, i.e. 62ms of the 274ms an open
+# measured end to end (see phase=pgrep in rg40xxv-kbd-toggle.log).  $()
+# would fork again, which is why this sets a global instead of returning.
+osk_pid_from_lock() {
+	OSK_PIDS=""
+	[ -r "$OSK_LOCK" ] || return 1
+	# Do NOT test read's exit status here.  take_lock() writes the pid with
+	# no trailing newline, so EOF arrives before the delimiter and dash's
+	# read returns 1 - while still filling the variable (verified on the
+	# device: rc=1 v=[329146]).  Testing `$?' - which the first version of
+	# this did - rejected a perfectly good lock and fell back to the 51ms
+	# pgrep on every single press, i.e. silently undid the whole point.
+	_op=""
+	IFS= read -r _op < "$OSK_LOCK" 2>/dev/null
+	[ -n "$_op" ] || return 1
+	[ -d "/proc/$_op" ] && kill -0 "$_op" 2>/dev/null || return 1
+	OSK_PIDS="$_op"
+	return 0
+}
+
+# Kill only what is provably a keyboard.  One `tr` fork, and only on the
+# fallback path (send_osk failing = dead or hung resident, or a legacy
+# image with xvkbd running) - once in a blue moon, unlike the pgrep that
+# ran on every press.  Needed because the pid came from a lock file in
+# /tmp, which is sticky: after a crash it can be stale, and a recycled pid
+# must not take an innocent process down with it.
+#
+# The pattern is anchored by the trailing space: cmdline always ends with a
+# NUL, which tr turns into that space, so "rg40xxv-osk " matches with or
+# without arguments - and "rg40xxv-osk-nav" (the d-pad selector, killing
+# which freezes key selection) does NOT match, since "-" follows "osk".
+osk_kill() {
+	for _kp in $1; do
+		_kc=$(tr '\0' ' ' < "/proc/$_kp/cmdline" 2>/dev/null) || continue
+		case "$_kc" in
+		*"rg40xxv-osk "* | *xvkbd* | *matchbox-keyboard*)
+			kill "$_kp" 2>/dev/null ;;
+		esac
+	done
+}
+
+# Only when the lock cannot answer (crash, or an old image where the
+# keyboard was started by hand) do we pay for a scan of /proc.  Same
+# pattern as before: xvkbd/matchbox stay as fallbacks for old images, and
+# their arms are guarded like the osk one so a stray word in some other
+# cmdline cannot match.
+if ! osk_pid_from_lock; then
+	OSK_PIDS=$(pgrep -f '/rg40xxv-osk( |$)|(^|[/ ])(xvkbd|matchbox-keyboard)( |$)' 2>/dev/null)
+fi
+_mark pids
+
+if [ -f "$FLAG" ] && [ -n "$OSK_PIDS" ]; then
+	echo "$(date +%s) close pids=$OSK_PIDS" >> /tmp/rg40xxv-kbd-toggle.log
+	# A cold start forks its retract; wait it out BEFORE hide() runs,
+	# because hide() now restores the window in-process and a restore
+	# landing under a shrink strands the window (see SHRINK_LOCK).  The
+	# resident path never sets the lock, so this is a no-op there.
+	_n=0
+	while [ -f "$SHRINK_LOCK" ] && [ "$_n" -lt 40 ]; do
+		sleep 0.05 2>/dev/null || break
+		_n=$((_n + 1))
+	done
+	# Hide, don't kill: the resident keeps its drawn windows, so the next
+	# open is a window move, not a cold start.
+	if send_osk "hide"; then
+		# The keyboard restores the window itself, from inside hide(),
+		# BEFORE it parks - so the keys are still covering y=280..480
+		# while the window re-expands, and nothing can show through.
+		# Restoring from here would be a second restore and too late:
+		# the recording measured 250ms of exposed wallpaper and desktop
+		# icons between the keys leaving and the window coming back.
+		:
+	else
+		# send failing = no FIFO reader = legacy keyboard
+		# (xvkbd/matchbox) or hung resident -> kill, and restore here
+		# because nobody else will.  osk_kill checks the cmdline first
+		# (see above): the pid may have come out of a stale lock.
+		osk_kill "$OSK_PIDS"
+		/usr/local/bin/rg40xxv-osk-frame restore 2>/dev/null
+	fi
+	rm -f "$FLAG"
+	_mark close
+	exit 0
+fi
+
+# Resolve the application window to type into.
+#
+# _NET_ACTIVE_WINDOW is not trustworthy on its own. Measured on hardware:
+# after the OSK was closed while it held focus, the root property still
+# named the dead xvkbd window, that id had already been recycled by the X
+# server, and xvkbd would have been started with -window <gone>, so every
+# keystroke would fail with BadWindow. rg40xxv-osk-frame focused asks i3's
+# own tree (i3 rewrites it on every focus change, so it cannot go stale),
+# skipping the keyboard itself, and only falls back to the root property
+# when that id still resolves to a window.
+TARGET=""
+
+# --- explicit target (A82) -------------------------------------------------
+# dmenu calls XGrabKeyboard(); while a dmenu prompt is up i3 never receives
+# the Menu key (XF86Tools), so the key binding below cannot raise this
+# keyboard - the user sees "可直接输入6位颜色" but has no way to type one
+# (measured 2026-12-08).  A caller that owns such a prompt resolves its X id
+# and passes it here: `rg40xxv-kbd-toggle 0x<id>`.  It is used for both the
+# resident show ("show <id>", so show() retracts *that* window) and the cold
+# start (-window).  Without an argument nothing changes.
+case "${1:-}" in
+	0x* | [0-9]*) EXPLICIT_TARGET="${1}" ;;
+	*) EXPLICIT_TARGET="" ;;
+esac
+
+# Printed to stdout, so callers capture it with $(...).  Kept as a function
+# because the two cold paths (spawn with -window, xvkbd) need it while the
+# resident path does NOT: the resident re-reads the focused window itself,
+# in-process, from show() (see _make_room) - a subprocess here would cost
+# ~190ms of python3 startup for something the running process already knows.
+resolve_target() {
+	if [ -x /usr/local/bin/rg40xxv-osk-frame ]; then
+		/usr/local/bin/rg40xxv-osk-frame focused 2>/dev/null
+		return 0
+	fi
+	if command -v xprop >/dev/null 2>&1; then
+		# xprop ships with x11-utils, which is in this board's package list.
+		_t=$(xprop -root _NET_ACTIVE_WINDOW 2>/dev/null | awk '{print $NF}')
+		if [ -n "$_t" ] && ! xwininfo -id "$_t" >/dev/null 2>&1; then
+			_t=""
+		fi
+		case "$_t" in
+			'' | 0x0 | 0x00000000) _t="" ;;
+		esac
+		if [ -n "$_t" ] && xprop -id "$_t" WM_CLASS 2>/dev/null | grep -qi xvkbd; then
+			_t=""
+		fi
+		printf '%s' "$_t"
+		return 0
+	fi
+	return 0
+}
+
+_mark focus
+
+# Prefer the self-drawn keyboard (rg40xxv-osk); keep xvkbd as the first
+# fallback and matchbox only as the last resort.
+if [ -f /usr/local/bin/rg40xxv-osk ]; then
+	# Retract the window that will receive the keystrokes into the strip
+	# above the keyboard (640x480 screen: a tiled window is ~460px tall and
+	# would simply be hidden behind the keys).  It covers that strip edge to
+	# edge - with several windows open, i3 re-tiles the others behind it, so
+	# anything less than exact would leave them peeking through - and it
+	# does this for whatever is focused, terminal or not.  Restore happens
+	# in the close branch above. The strip top is KB_FRAME_TOP=280 in
+	# rg40xxv-osk-frame, which matches the keyboard's own POS_Y.
+	#
+	# The retract is FORKED, not awaited (P7: 2002ms -> ~1.0s to open).
+	# Measured on hardware: retract 399ms, keyboard needs 659ms to map,
+	# so it still lands first and i3 lays the two windows out in one
+	# pass - with ~300ms to spare. Losing that race would cost a
+	# one-frame relayout, never a hidden terminal: the keyboard maps
+	# last either way. Serially the three steps (focused 187 + shrink
+	# 399 + spawn 659) were the bulk of the old 2002ms; overlapping the
+	# middle step takes it off the critical path entirely.
+	echo "$(date +%s) open target=$TARGET pids=$OSK_PIDS" >> /tmp/rg40xxv-kbd-toggle.log
+	# Keyboard comes up one of two ways:
+	#   resident alive   -> one FIFO write ("show <target>"), ~2ms, keys
+	#                       already drawn; this is the (l) fix
+	#   no resident      -> cold start (first open after session boot)
+	#   resident but mute-> hung python / legacy xvkbd: kill, cold start
+	if [ -n "$OSK_PIDS" ] && send_osk "show${EXPLICIT_TARGET:+ $EXPLICIT_TARGET}"; then
+		# (A10) The resident does everything else in-process: show()
+		# raises the keys, then reads the focused window off i3's tree
+		# and floats it into the strip - all inside the process that is
+		# already running, right after the keys are on screen.  This
+		# branch used to fork a background job that ran
+		# rg40xxv-osk-frame twice (focus query, then retract) and
+		# patched the target in afterwards; each invocation costs
+		# ~190ms of python3 startup alone, and the window still did not
+		# settle until 600-850ms after the keys, in three visible steps
+		# (floating, resizing, moving).  Now: keys ~100ms, window
+		# ~100ms behind them, one step.
+		_mark show
+		echo "$(date +%s) open resident-first pids=$OSK_PIDS" >> /tmp/rg40xxv-kbd-toggle.log
+	elif [ -n "$OSK_PIDS" ]; then
+		osk_kill "$OSK_PIDS"
+		TARGET="${EXPLICIT_TARGET:-$(resolve_target)}"
+		_mark focus
+		spawn_osk
+	else
+		TARGET="${EXPLICIT_TARGET:-$(resolve_target)}"
+		_mark focus
+		spawn_osk
+	fi
+	# Cold start has no resident to talk to: the target is needed up front
+	# (-window on spawn) and the retract forks alongside it.
+	if [ -n "$TARGET" ] && [ -x /usr/local/bin/rg40xxv-osk-frame ]; then
+		: > "$SHRINK_LOCK"
+		(
+			/usr/local/bin/rg40xxv-osk-frame shrink "$TARGET" 2>/dev/null
+			rm -f "$SHRINK_LOCK"
+		) &
+	fi
+	_mark show
+elif command -v xvkbd >/dev/null 2>&1; then
+	# Legacy path (image without the self-drawn keyboard): retract the
+	# target, then start xvkbd at the same place the keyboard now draws
+	# itself. -no-keypad drops its second keypad panel - the board layout
+	# is already a full 6-row keyboard and the panel would go off-screen.
+	# TARGET may still be empty here - the resident path defers it to the
+	# background - and this branch runs exactly when there is no resident.
+	if [ -z "$TARGET" ]; then
+		TARGET="${EXPLICIT_TARGET:-$(resolve_target)}"
+		_mark focus
+	fi
+	if [ -n "$TARGET" ] && [ -x /usr/local/bin/rg40xxv-osk-frame ]; then
+		/usr/local/bin/rg40xxv-osk-frame shrink "$TARGET" 2>/dev/null
+	fi
+	if [ -n "$TARGET" ]; then
+		xvkbd -geometry 640x200+0-0 -no-keypad -no-jump-pointer -window "$TARGET" \
+			>/dev/null 2>&1 &
+	else
+		xvkbd -geometry 640x200+0-0 -no-keypad -no-jump-pointer >/dev/null 2>&1 &
+	fi
+elif command -v matchbox-keyboard >/dev/null 2>&1; then
+	# fallback only; typing into the focused window will not work with it
+	matchbox-keyboard >/dev/null 2>&1 &
+fi
+
+# (A10) Everything the keyboard's arrival depends on is done by this
+# point; the retract is deliberately NOT part of it (see below).
+_mark preflag
+
+# (A10) One beat, so the show commits y=POS_Y before FLAG appears: nav
+# parses its d-pad grid out of xwininfo the moment FLAG shows up, and a grid
+# read at the parked y=HIDDEN_Y would stick for the whole open session (d-pad
+# warps would land off-screen).  The retract is deliberately NOT awaited -
+# it used to be `wait "$SHRINK_PID"` (measured 850ms), which put FLAG a full
+# 580ms after the keyboard was already on screen; it moves a different
+# window (the application), so only a close waits for it (SHRINK_LOCK).
+sleep 0.1 2>/dev/null
+
+_mark shrink
+
+# Best effort: the flag is what switches the d-pad over to mouse motion.
+touch "$FLAG" 2>/dev/null
+_mark total
+exit 0

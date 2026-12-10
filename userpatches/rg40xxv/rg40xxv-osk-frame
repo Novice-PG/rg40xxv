@@ -1,0 +1,595 @@
+#!/usr/bin/python3
+# rg40xxv-osk-frame - retract the focused window into the strip above the
+# on-screen keyboard while the keyboard is open, restore it when it closes.
+#
+#   rg40xxv-osk-frame shrink <window-id>
+#   rg40xxv-osk-frame restore
+#
+# Called by /usr/local/bin/rg40xxv-kbd-toggle, i.e. from inside the X session.
+#
+# --- why this exists --------------------------------------------------------
+# The panel is 640x480.  The OSK itself is 640x158 and is bottom anchored, so
+# it owns y=321..479, and a normal tiled window is ~460px tall: it would sit
+# behind the keyboard and the user could not see the line they just typed.
+# The window is therefore retracted ("缩进") into the free strip above the
+# keyboard: full width, top below the i3 bar, bottom exactly on y=280 so it
+# rests on the keyboard frame.
+#
+# The first cut squeezed it to a single 17px line, which technically kept the
+# prompt visible but threw away the scrollback you had just been reading.
+# That was rejected: the strip should be filled ("占满") instead - measured on
+# hardware that is 297px, 22 whole text rows, against the 1 row before.
+#
+# It has to fill *exactly*.  With several windows open, floating this one
+# makes i3 re-tile the others behind it, so any pixel the retracted window
+# does not cover (the 5px that a snapped-down height used to leave under the
+# status bar) is a hole showing somebody else's content.  Hence cover() asks
+# for strip-minus-frame, reads back i3's own rectangle and corrects the
+# difference, rather than trusting a computed size.
+#
+# --- how the shrink is done -------------------------------------------------
+# i3 is a tiling WM: a plain "resize set" on a tiled window is thrown away by
+# the next layout pass, so the window is floated first, and on restore
+# "floating disable" hands it straight back to i3's layout, which is also what
+# puts it back at its original size and position - no geometry bookkeeping
+# needed for the common (tiled) case, and the other windows return to their
+# previous split automatically.
+#
+# i3-msg "resize set" reports {"success":true} but does NOT change this
+# window's height (measured: asked for 17, stayed at 50, with and without the
+# px unit), while "floating enable" and "move position" both work.  So the
+# size goes through XResizeWindow via xdotool instead, which does take effect
+# and survives the following "move position".
+#
+# Coordinates: i3 moves and reports *frames*, xdotool resizes *client areas*,
+# and they differ by the border - i3 reports 642x292 for a 640x290 client
+# here, i.e. 1px a side, even though current_border_width says 0.  Every
+# position therefore comes from i3's rectangle, never from the size we asked
+# for; the bottom edge lands on 280 to the pixel.
+#
+# The window is whatever is focused when the keyboard opens - terminal or
+# not.  xvkbd itself is the only thing excluded (defensively; the toggle
+# already refuses it as a target).
+#
+# State lives in /tmp (tmpfs, wiped at reboot - the OSK cannot survive a
+# reboot either, so a stale record is impossible in practice).
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+STATE = "/tmp/rg40xxv-osk-win.json"
+SCREEN_W = 640
+SCREEN_H = 480
+# i3 config: for_window [title="Keyboard"] ... move position 0 280 px with
+# "border pixel 1", so the keyboard's frame starts at y=280 and xvkbd's
+# client window at y=321 (xwininfo shows 640x158 at +1+321).  The strip ends
+# at the frame, i.e. at 280, so it neither overlaps the keys nor leaves a gap.
+KB_FRAME_TOP = 280
+def run(cmd):
+    """One command, never a hang.
+
+    i3-msg, xdotool and xprop are all short-lived, but every one of them
+    talks to a socket that can wedge (a stuck i3, an X server mid-restart)
+    - and this runs on the interactive keyboard path, inside the resident
+    keyboard process, where a blocked call would freeze open/close for
+    good.  A timeout surfaces as the same "no answer" shape the callers
+    already handle (rc != 0, empty stdout).
+    """
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 124, "", str(exc))
+
+
+def i3(criterion, *cmds):
+    """Run an i3 command for one window (criteria form, no shell)."""
+    arg = "[id=\"0x%x\"] %s" % (criterion, " ; ".join(cmds))
+    return run(["i3-msg", arg])
+
+
+def get_tree():
+    out = run(["i3-msg", "-t", "get_tree"]).stdout
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def find(node, wid):
+    """Node whose *X* window id is wid.
+
+    Matching on i3's container "id" does not work: those are i3-internal
+    numbers unrelated to the X id (measured: the state file kept coming back
+    with the hardcoded default rect 0,0,640x200, which is what is written
+    when this returns None), so the "window" field is the only correct key.
+    """
+    if node.get("window") == wid:
+        return node
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            hit = find(child, wid)
+            if hit is not None:
+                return hit
+    return None
+
+
+def focused_node(node):
+    if node.get("focused"):
+        return node
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            hit = focused_node(child)
+            if hit is not None:
+                return hit
+    return None
+
+
+def focused_wid():
+    """Hex id of the window to type into, or 0.
+
+    _NET_ACTIVE_WINDOW goes stale - measured on hardware: after the OSK was
+    closed while it held focus, the root property still named the dead xvkbd
+    window (0xe00185), that id had already been recycled by the X server, and
+    xvkbd would have been launched with -window pointing at a nonexistent
+    window, so every keystroke would fail with BadWindow.  i3 rewrites its
+    tree on every focus change, so the "focused" node is authoritative; the
+    root property is only a fallback, and only when it still resolves.
+
+    A focused node without a "window" (workspace, dock, i3bar) and the
+    keyboard itself are both useless as a typing target -> 0.
+    """
+    node = focused_node(get_tree() or {})
+    if node is not None:
+        wid = node.get("window")
+        props = node.get("window_properties") or {}
+        name = "%s %s" % (props.get("class", ""), props.get("instance", ""))
+        if wid and "xvkbd" not in name.lower() and exists(wid):
+            return wid
+
+    out = run(["xprop", "-root", "_NET_ACTIVE_WINDOW"]).stdout
+    m = re.search(r"0x[0-9a-fA-F]+", out)
+    if m:
+        try:
+            wid = int(m.group(0), 16)
+        except ValueError:
+            wid = 0
+        if wid and exists(wid) and "xvkbd" not in wm_class(wid):
+            return wid
+    return 0
+
+
+def exists(wid):
+    return run(["xwininfo", "-id", "0x%x" % wid]).returncode == 0
+
+
+def wm_class(wid):
+    return run(["xprop", "-id", "0x%x" % wid, "WM_CLASS"]).stdout.lower()
+
+
+def i3_rect(wid):
+    """i3's rectangle for a window (includes the window frame), or None.
+
+    This is the coordinate system we have to work in: i3 positions and
+    reports frames, while xdotool/xwininfo talk about the client area, and
+    the two differ by the border (measured: rect 642x292 for a 640x290
+    client, i.e. 1px per side even though current_border_width says 0).
+    """
+    tree = get_tree()
+    if not tree:
+        return None
+    node = find(tree, wid)
+    if node is None:
+        return None
+    rect = node.get("rect") or {}
+    return [int(rect.get("x") or 0), int(rect.get("y") or 0),
+            int(rect.get("width") or 0), int(rect.get("height") or 0)]
+
+
+def _parents(tree):
+    """Map of node id -> parent node, for walking up from a window."""
+    parent = {}
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        for key in ("nodes", "floating_nodes"):
+            for child in node.get(key) or []:
+                if child.get("id") is not None:
+                    parent[child["id"]] = node
+                stack.append(child)
+    return parent
+
+
+def workspace_top(wid=None, tree=None):
+    """Top edge of the usable screen area - i.e. the bottom of the i3 bar.
+
+    Taken from the rectangle of the workspace the target window lives on,
+    because the bar height follows the i3 font and would otherwise have to be
+    guessed (measured on hardware: 58px, not the 20px it looks like in a
+    scaled screenshot).
+
+    Walking up from the window matters: this machine has two workspaces and
+    the hidden one reports rect 0,0,0,0, so "the first workspace in the tree"
+    would return y=0 and the terminal would be pulled up over the bar.
+    """
+    if tree is None:
+        tree = get_tree()
+    if tree:
+        node = find(tree, wid) if wid else None
+        if node is None:
+            node = focused_node(tree)
+        parent = _parents(tree)
+        while node is not None:
+            if node.get("type") == "workspace":
+                rect = node.get("rect") or {}
+                if int(rect.get("height") or 0) > 0:
+                    return int(rect.get("y") or 0)
+            node = parent.get(node.get("id"))
+        for node in _walk(tree):
+            if node.get("type") == "workspace" and node.get("visible"):
+                rect = node.get("rect") or {}
+                if int(rect.get("height") or 0) > 0:
+                    return int(rect.get("y") or 0)
+    return 20
+
+
+def _walk(node):
+    yield node
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            for sub in _walk(child):
+                yield sub
+
+
+def cover(wid, ws_y):
+    """Resize a floated window so its frame covers the whole strip above the
+    keyboard: x 0..640, y ws_y..KB_FRAME_TOP (bottom exactly on 280).
+
+    Why iterate instead of computing once: i3 reports the frame while
+    xdotool sets the client area, and the difference is not documented
+    (measured here: 1px per side, even though current_border_width says 0).
+    So ask for strip-minus-two, read back what i3 actually got, and correct
+    the difference - two rounds at most.  Applications are allowed to refuse
+    (minimum sizes), in which case the loop stops at the last answer and
+    shrink() keeps the bottom edge on 280 rather than burying the keyboard.
+
+    Off-grid sizes are fine: measured on hardware, xterm keeps a requested
+    640x295 instead of snapping back to its 4+13n grid (290), so the window
+    can cover 297px of strip exactly and still draws whole text rows - the
+    extra 5px end up as its own background, not as a hole showing the
+    windows underneath.
+    """
+    want_w = SCREEN_W
+    want_h = KB_FRAME_TOP - ws_y
+    if want_h < 40:
+        # Bar taller than the keyboard area (should not happen, but never
+        # produce a negative size).
+        want_h = 40
+
+    client_w = want_w - 2
+    client_h = want_h - 2
+    frame = None
+    for _ in range(3):
+        if client_w < 1 or client_h < 1:
+            break
+        run(["xdotool", "windowsize", str(wid),
+             str(client_w), str(client_h)])
+        # 150ms used to be spent here "letting i3 apply it".  xdotool's
+        # ConfigureRequest is a round trip through the server and i3 runs
+        # its resize handler before answering, so by the time xdotool
+        # returns the geometry IS applied - measured: 20ms is plenty and
+        # the extra 130ms was a third of the visible retract.
+        time.sleep(0.02)
+        frame = i3_rect(wid)
+        if frame is None or frame[2] <= 0:
+            break
+        delta_w = want_w - frame[2]
+        delta_h = want_h - frame[3]
+        if delta_w == 0 and delta_h == 0:
+            break
+        client_w += delta_w
+        client_h += delta_h
+    return frame
+
+
+def load_state():
+    try:
+        with open(STATE) as fh:
+            return json.load(fh)
+    except (IOError, ValueError):
+        return None
+
+
+def save_state(state):
+    with open(STATE, "w") as fh:
+        json.dump(state, fh)
+
+
+def shrink(wid):
+    """Float the target into the strip above the keyboard.
+
+    (A10) All three probes - is it there, is it the keyboard itself, what
+    are its geometry and workspace - used to be separate processes
+    (xwininfo, xprop, and two i3-msg get_tree).  Measured on this board a
+    process is the expensive part: i3-msg get_tree is 9ms and xprop is
+    10ms, but python3's own startup is 74-124ms, so every extra
+    `rg40xxv-osk-frame` invocation cost ~190ms.  One tree answers all three
+    questions in one 9ms round trip, and this function is now called from
+    inside the already-running keyboard, so it costs nothing to start.
+    """
+    tree = get_tree()
+    node = find(tree, wid) if tree else None
+    if node is None:
+        # Not managed by i3: either gone, or an unmanaged window.  Fall
+        # back to the probes, which do work outside the tree.
+        if not exists(wid):
+            return 1
+        cls = wm_class(wid)
+    else:
+        cls = ((node.get("window_properties") or {}).get("class") or "").lower()
+    if "xvkbd" in cls:
+        # Never retract the keyboard onto itself (defensive: the toggle
+        # already refuses to use xvkbd as a target).
+        return 0
+    if node is None:
+        # Not managed by i3, i.e. an override-redirect window.  dmenu's
+        # prompt is exactly that: it is not tiled, so there is nothing to
+        # float and nothing to restore, and stretching it to the 640x280
+        # strip would turn a one-line menu into a mostly empty box.  The
+        # keys only cover y=280..480 anyway, so a top-anchored dmenu stays
+        # visible untouched.  This path exists for "rg40xxv-rgb" raising
+        # the keyboard on its hex prompt (A82); typing still reaches dmenu
+        # because it owns the active keyboard grab and the OSK injects
+        # through XTEST.
+        return 0
+
+    state = load_state()
+    # Never re-save an already shrunk window as the "original".
+    if state is None or state.get("id") != wid:
+        rect = (node or {}).get("rect") or {}
+        wr = (node or {}).get("window_rect") or {}
+        save_state({
+            "id": wid,
+            "class": cls,
+            "floating": (node or {}).get("floating") in ("user_on", "auto_on"),
+            "border": (node or {}).get("border") or "normal",
+            "rect": [rect.get("x", 0), rect.get("y", 0),
+                     rect.get("width", SCREEN_W), rect.get("height", 200)],
+            # A113: i3 rect is the FRAME (border + titlebar), but
+            # xdotool windowsize sets the CLIENT area.  Restoring a window
+            # that was already floating (our GTK dialogs now are) with the
+            # frame size grew it by 4px + the titlebar on every OSK cycle.
+            "client": [int(wr.get("width") or 0),
+                       int(wr.get("height") or 0)],
+        })
+
+    ws_y = workspace_top(wid, tree=tree)
+    # Floated first: a tiled window belongs to i3's layout and any size or
+    # position set on it is thrown away by the next layout pass.  Floating
+    # also means the *other* windows get re-tiled behind us - which is why
+    # the cover has to be exact, otherwise they show through the leftover
+    # pixels between the status bar and this window.
+    i3(wid, "border pixel 0", "floating enable")
+    # `floating enable` is the layer change that lifts the desktop over
+    # everything; take it back down before cover() starts sizing this window.
+    lower_desktop()
+    frame = cover(wid, ws_y)
+    if frame is None:
+        frame = [0, ws_y, SCREEN_W, KB_FRAME_TOP - ws_y]
+
+    # Bottom edge on KB_FRAME_TOP even when the application would not shrink
+    # to our size: the keyboard has to stay visible, and a window that
+    # refuses simply reaches up over the status bar instead of down onto the
+    # keys.  `move position` takes frame coordinates, so this is exact - i3
+    # reports rect y+height == 280 afterwards (measured).
+    y = KB_FRAME_TOP - frame[3]
+    if y < 0:
+        y = 0
+    i3(wid, "move position 0 %d" % y)
+    # The `floating enable` above made i3 re-stack the desktop on top; take
+    # it back down while we are still here (see lower_desktop).
+    lower_desktop()
+    return 0
+
+
+def restore():
+    state = load_state()
+    if state is None:
+        return 0
+    wid = state.get("id")
+    try:
+        os.unlink(STATE)
+    except OSError:
+        pass
+    if not wid or not exists(wid):
+        # Window is gone (user quit the terminal while the OSK was up).
+        return 0
+
+    border = state.get("border") or "normal"
+    if state.get("floating"):
+        # border first on its own: the recorded rect includes the border,
+        # so the geometry is only right again once the border is back.
+        i3(wid, "border %s" % border)
+        # It was floating before: put the recorded rectangle back.  The
+        # border comes back first, so the rect (which included it) is right
+        # again by the time the geometry is applied.
+        x, y, w, h = state.get("rect") or [0, 0, SCREEN_W, 200]
+        i3(wid, "move position %d %d" % (x, y))
+        cw, ch = state.get("client") or [0, 0]
+        if cw > 0 and ch > 0:
+            # saved CLIENT size: windowsize is client-area based
+            run(["xdotool", "windowsize", str(wid), str(cw), str(ch)])
+        else:
+            run(["xdotool", "windowsize", str(wid), str(w), str(h)])
+    else:
+        # Tiled: i3 re-tiles it and restores the size itself.  Both
+        # commands in one i3-msg - the restore now runs inside the
+        # keyboard's hide(), and every millisecond it takes is a
+        # millisecond the keys would otherwise sit over a half-restored
+        # window.
+        i3(wid, "border %s" % border, "floating disable")
+    # `floating disable` re-tiles the window, which is exactly when i3 lifts
+    # the floating desktop over everything; see lower_desktop().
+    lower_desktop()
+    # (A81) No Ctrl+L nudge here any more.  A63 added it because urxvt
+    # stayed anchored at the TOP when the window grew back - ghost prompt
+    # on row 0, the live one mid-screen - and Ctrl+L "fixed" that by
+    # clearing the whole screen, throwing away the user's output.  The
+    # launcher now runs xterm with `resizeGravity: SouthWest`, which keeps
+    # the prompt on the last row in both directions, so the restore needs
+    # no keystroke at all and nothing touches the target's screen.
+    return 0
+
+
+def _desktop_node(tree):
+    """The i3 container of the pcmanfm desktop window, or None."""
+    if not tree:
+        return None
+    stack = [tree]
+    while stack:
+        n = stack.pop()
+        props = n.get("window_properties") or {}
+        if props.get("class") == "Pcmanfm" and n.get("window"):
+            return n
+        stack.extend(n.get("nodes") or [])
+        stack.extend(n.get("floating_nodes") or [])
+    return None
+
+
+LOWER_LOG = "/tmp/rg40xxv-osk-frame.log"
+# One X connection and the desktop's frame id, reused by every call: an
+# uncached lower_desktop() measured 24ms (mostly connect + i3 tree), which
+# is longer than the raise it is meant to catch.
+_DESK = {"dpy": None, "frame": None}
+
+
+def _marker(state, before, after, ms):
+    """A line per *actual* lowering: when it happened, where the desktop
+    frame was, how long the X round trip took.  This is what told us the
+    black flash was i3 re-stacking the desktop during our own command
+    (A10), so it stays - only real work is recorded, the half of the calls
+    that find the frame already at the bottom stay silent.  /tmp is tmpfs
+    and wiped at reboot, so the file cannot outlive a session."""
+    try:
+        with open(LOWER_LOG, "a") as fh:
+            fh.write("%.4f %s %s->%s %.1fms\n"
+                     % (time.time(), state, before, after, ms))
+    except Exception:
+        pass
+
+
+def lower_desktop():
+    """Put the pcmanfm desktop back at the bottom of the X stack, now.
+
+    (A10) i3 keeps floating windows above tiled ones, so every
+    `floating enable` / `floating disable` we send makes it re-stack the
+    desktop frame to the very top - 640x480 of dark wallpaper over the whole
+    screen.  winclamp lowers it again on the next i3 window event and on its
+    safety timer, but that pass is what decides how long the black lasts:
+    measured on hardware the frame sat on top for 50-250ms on every keyboard
+    close, i.e. 1-5 recorded frames of a black screen.
+
+    Running this right after our own i3-msg closes that hole - i3 has
+    already applied the command by the time the call returns, so there is no
+    raise left to catch.  Everything expensive is cached (the X connection
+    and the desktop's frame id never change while pcmanfm runs), so a call
+    costs two X round trips rather than the measured 24ms of a cold one.
+    """
+    global _DESK
+    try:
+        from Xlib import X
+    except Exception:
+        return
+    try:
+        if _DESK["dpy"] is None:
+            from Xlib import display as xdisplay
+            _DESK["dpy"] = xdisplay.Display()
+        dpy = _DESK["dpy"]
+        root = dpy.screen().root
+        kids = root.query_tree().children              # bottom-to-top
+        if not kids:
+            return
+        frame = _DESK["frame"]
+        if frame is None or not any(k.id == frame for k in kids):
+            # First call, or pcmanfm restarted: resolve through the i3 tree.
+            node = _desktop_node(get_tree())
+            if node is None or not node.get("window"):
+                return
+            frame = dpy.create_resource_object(
+                "window", node["window"]).query_tree().parent.id
+            _DESK["frame"] = frame
+            kids = root.query_tree().children
+            if not kids:
+                return
+        before = next((k for k, w in enumerate(kids) if w.id == frame), None)
+        if before == 0:
+            return                       # already the lowest, nothing to do
+        t0 = time.time()
+        dpy.create_resource_object("window", frame).configure(
+            stack_mode=X.Below)
+        kids = root.query_tree().children
+        after = next((k for k, w in enumerate(kids) if w.id == frame), None)
+        _marker("lowered", before, after, (time.time() - t0) * 1000.0)
+    except Exception:
+        # Rebuild on the next call instead of going quiet for good after an
+        # X restart or a vanished desktop window.
+        _DESK = {"dpy": None, "frame": None}
+
+
+def sync_screen():
+    """Adopt the live root geometry for a STANDALONE invocation.
+
+    The resident keyboard loads this file as a module and overrides
+    SCREEN_W/SCREEN_H/KB_FRAME_TOP with its own values (set_ui_scale), so
+    the defaults above only matter when rg40xxv-kbd-toggle runs the script
+    itself for a COLD start.  That used to keep the 640x480 panel numbers on
+    a 1080p HDMI session, so a cold-started keyboard retracted the window
+    into a 640x232 strip in the top-left corner instead of the full-width
+    strip above the keys at y=680.  Mirror set_ui_scale: 2x from 720p up,
+    board height 200*scale, frame top = screen_h - that height.
+    """
+    global SCREEN_W, SCREEN_H, KB_FRAME_TOP
+    try:
+        parts = run(["xdotool", "getdisplaygeometry"]).stdout.split()
+        w, h = int(parts[0]), int(parts[1])
+    except (IndexError, ValueError, TypeError):
+        return                     # keep the panel defaults
+    if w <= 0 or h <= 0:
+        return
+    scale = 2 if h >= 720 else 1
+    SCREEN_W, SCREEN_H = w, h
+    KB_FRAME_TOP = h - 200 * scale
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "focused":
+        wid = focused_wid()
+        if not wid:
+            return 1
+        sys.stdout.write("0x%x\n" % wid)
+        return 0
+    if len(argv) >= 2 and argv[1] == "shrink":
+        if len(argv) < 3 or not argv[2]:
+            return 0
+        try:
+            wid = int(argv[2], 16)
+        except ValueError:
+            return 1
+        # Standalone (cold-start) call: no resident keyboard has pushed its
+        # screen geometry into this module.  A no-op when the root really is
+        # the 640x480 panel; the HDMI case is why this exists.
+        sync_screen()
+        return shrink(wid)
+    if len(argv) >= 2 and argv[1] == "restore":
+        return restore()
+    sys.stderr.write(
+        "usage: rg40xxv-osk-frame focused | shrink <window-id> | restore\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,4 @@
+[default-routes]
+alsa_card.platform-5096000.codec:output:analog-output-headphones={"channelMap":["FL", "FR"], "mute":false, "channelVolumes":[0.421901, 0.421901], "latencyOffsetNsec":0}
+alsa_card.platform-5096000.codec:output:analog-output-speaker={"channelMap":["FL", "FR"], "mute":false, "channelVolumes":[1.000000, 1.000000], "latencyOffsetNsec":0}
+alsa_card.platform-5096000.codec:profile:output:stereo-fallback=["analog-output-speaker"]

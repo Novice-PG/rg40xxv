@@ -1,0 +1,127 @@
+#!/bin/sh
+# rg40xxv-wallpaper - desktop wallpaper picker (spec g).
+#
+#   rg40xxv-wallpaper           dmenu picker over the shipped images
+#   rg40xxv-wallpaper <path>    apply a specific image directly
+#
+# pcmanfm --desktop (started from the i3 config) owns the root window, so
+# the wallpaper is pcmanfm's, not feh's: --set-wallpaper both updates the
+# running desktop instance (it talks to it over D-Bus) and persists the
+# choice in pcmanfm's own desktop config for the next boot.
+#
+# Defence in depth, because the primary path depends on a live desktop
+# instance (and once hung on D-Bus when none was running):
+#   1. pcmanfm --set-wallpaper=... --wallpaper-mode=stretch   (primary)
+#   2. if that fails: write ~/.config/pcmanfm/default/desktop-items-0.conf
+#      (group [*], keys wallpaper= / wallpaper_mode= - the real location
+#      and key names for pcmanfm 1.4.0, verified against the device's
+#      binary strings and its live config; A58 caught the earlier guess
+#      ~/.config/libmanfm.conf / [desktop] / wall_paper= being written
+#      to a file pcmanfm never reads) and bounce the desktop instance
+#      so the new config loads.
+# The picker is dmenu - one press one select - and the OSK can type the
+# filter letters, so this is fully usable without a physical keyboard.
+# It is also reachable from the desktop shortcut 壁纸 (spec c).
+
+DIR=/usr/share/backgrounds/rg40xxv
+
+log() { echo "rg40xxv-wallpaper: $*" >&2; }
+
+apply() {
+	f="$1"
+	if [ ! -f "$f" ]; then
+		log "no such image: $f"
+		return 1
+	fi
+
+	# 1. primary path - pcmanfm talks to the running desktop over
+	#    D-Bus and persists the choice itself. Two failure modes were
+	#    measured on the device (A58): with a desktop instance up the
+	#    call can block on D-Bus forever (timeout -> 124); with no
+	#    instance it returns 0 WITHOUT persisting anything (fake
+	#    success - conf kept the old path). So rc=0 alone is not
+	#    enough: the config must actually carry the new path before
+	#    we trust it, otherwise fall through to (2).
+	conf="$HOME/.config/pcmanfm/default/desktop-items-0.conf"
+	if timeout 5 pcmanfm --set-wallpaper="$f" --wallpaper-mode=stretch \
+		>/dev/null 2>&1; then
+		# pcmanfm persists the pick over D-Bus asynchronously: on the
+		# first live re-test the conf still held the old path a few ms
+		# later, which made the verified path fall through to the
+		# fallback even though the primary had worked.  Poll briefly.
+		_i=0
+		while [ "$_i" -lt 10 ]; do
+			if grep -qxF "wallpaper=$f" "$conf" 2>/dev/null; then
+				log "set: $f (pcmanfm)"
+				return 0
+			fi
+			sleep 0.1
+			_i=$((_i + 1))
+		done
+	fi
+
+	# 2. fallback - no desktop instance answered: write pcmanfm's own
+	#    desktop config and restart only the desktop (desktop-off
+	#    flags the manager; file manager windows the user opened are
+	#    separate processes and survive). Path/group/keys are the real
+	#    ones for pcmanfm 1.4.0 (A58) - the old guess wrote a file
+	#    pcmanfm never reads, which is why picks never survived.
+	conf="$HOME/.config/pcmanfm/default/desktop-items-0.conf"
+	mkdir -p "$(dirname "$conf")"
+	touch "$conf"
+	if grep -q '^\[\*\]' "$conf" 2>/dev/null; then
+		# awk with an exact-string header test - the earlier sed
+		# range choked on the escaped brackets ("意外的 ,"), and
+		# this block had never run before A58's live fallback test.
+		# wallpaper_common must be 1: with 0 pcmanfm reads the
+		# per-desktop wallpaper%d keys and ignores wallpaper= (A58
+		# measured - black desktop despite a correct wallpaper=).
+		# (A58 fix) This used to end the awk program with END and then
+		# a bare rule - mawk rejects that ("missing ) near end of
+		# line"), so the fallback silently left the old conf in place.
+		# Emit the three keys right after the [*] header and drop any
+		# stale copies inside that section; no END/seen bookkeeping,
+		# which also used to drop an existing wallpaper_common=1.
+		awk -v f="$f" '
+			$0 == "[*]" { print; print "wallpaper=" f
+			              print "wallpaper_mode=stretch"
+			              print "wallpaper_common=1"; skip=1; next }
+			/^\[/ { skip=0 }
+			skip && ($0 ~ /^wallpaper=/ || $0 ~ /^wallpaper_mode=/
+			         || $0 ~ /^wallpaper_common=/) { next }
+			{ print }
+		' "$conf" >"$conf.tmp" && mv "$conf.tmp" "$conf"
+	else
+		printf '[*]\nwallpaper=%s\nwallpaper_mode=stretch\nwallpaper_common=1\n' "$f" >>"$conf"
+	fi
+	pcmanfm --desktop-off >/dev/null 2>&1
+	sleep 1
+	# setsid: the picker usually runs under a short-lived shell (i3
+	# exec / su -c). A bare `&` here let the new desktop instance die
+	# of SIGHUP when that shell exited - measured: wallpaper painted,
+	# then the whole desktop gone a second later.
+	setsid pcmanfm --desktop >/dev/null 2>&1 &
+	log "set: $f (desktop-items-0.conf + desktop restart)"
+}
+
+pick() {
+	# dmenu lists one entry per line; sorted so the picker is stable
+	# Font follows the UI scale: 13px is the 640x480 size, 26px on 1080p
+	# HDMI (a fixed 13px is a one-millimetre line there).
+	_scale=$(cat /tmp/rg40xxv-ui-scale 2>/dev/null || echo 1)
+	case "$_scale" in 1|2) ;; *) _scale=1 ;; esac
+	ls "$DIR" 2>/dev/null | sort |
+		# (A76) pixel-size font: a point-size dmenu follows Xft.dpi and
+		# took 41px at the top of this 640x480 screen when it was 192.
+		dmenu -i -fn "monospace:pixelsize=$((13 * _scale))" \
+			-p "选择壁纸 (↑↓+回车):" >/tmp/.rg40xxv-wallpick
+	choice=$(cat /tmp/.rg40xxv-wallpick 2>/dev/null)
+	rm -f /tmp/.rg40xxv-wallpick
+	[ -z "$choice" ] && return 0
+	apply "$DIR/$choice"
+}
+
+case "${1:-}" in
+	"") pick ;;
+	*) apply "$1" ;;
+esac

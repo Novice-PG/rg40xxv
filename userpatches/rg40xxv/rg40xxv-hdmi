@@ -1,0 +1,308 @@
+#!/bin/sh
+# RG40XXV HDMI hotplug: external-first policy, one implementation shared by
+# every display mode (i3 today, the future RetroArch/KMS launcher).
+#
+# When HDMI is connected:  HDMI-1 gets the monitor's preferred mode (EDID),
+#                          becomes primary, DSI-1 is turned off and its
+#                          backlight is powered down.
+# When it is removed:      DSI-1 goes back to 640x480 primary, backlight on.
+# Audio (optional):        default PipeWire sink follows HDMI (card 1) and
+#                          back to the codec (card 0) on unplug.
+#
+# Config: /etc/default/rg40xxv-hdmi
+#   HDMI_MODE=double|integer|native|1920x1080
+#              double  = native EDID timing + integer upscale (1080p signal,
+#                        logical 960x540 at 2x: handheld UI, TV-sized)
+#              integer = 4:3 integer mode (1280x960) instead of native timing
+#   AUDIO_SWITCH=yes|no
+#
+# Called by rg40xxv-hdmi.service (udev hotplug) and by .xinitrc at session
+# start.  Exits without touching anything when X is not running; the KMS
+# (RetroArch) path will be added together with the dual-boot launcher.
+set -u
+
+CFG=/etc/default/rg40xxv-hdmi
+HDMI_MODE=auto
+AUDIO_SWITCH=yes
+if [ -r "$CFG" ]; then . "$CFG"; fi
+
+USER_NAME=anbernic
+USER_UID=1000
+XAUTH=/home/anbernic/.Xauthority
+
+am_root() { [ "$(id -u)" -eq 0 ]; }
+
+# Called as root by rg40xxv-hdmi.service (udev); also called from .xinitrc as
+# the desktop user so the output is already right when i3 starts.  /run is
+# root-only, so the user invocation logs to /tmp instead.
+if am_root; then
+	LOG=/run/rg40xxv-hdmi.log
+	LOCK=/run/rg40xxv-hdmi.lock
+else
+	LOG=/tmp/rg40xxv-hdmi.log
+	LOCK=/tmp/rg40xxv-hdmi.lock
+fi
+
+log() { echo "$(date -Is) $*" >>"$LOG" 2>/dev/null; }
+
+# Serialize hotplug storms; one instance at a time.
+#
+# The root (udev) caller gives up after 8s so a storm cannot queue up.  The
+# in-session caller must NOT give up: .xinitrc runs it *before*
+# rg40xxv-ui-profile precisely so the profile sees the real output, and the
+# root instance can still be holding this lock (it may be waiting for X or
+# for PipeWire).  Timing out there left the fresh 1080p session built at the
+# 640x480 scale and then forced a second getty restart - a visible flash.
+# Blocking is bounded: when .xinitrc runs, X is already up, so the root
+# instance's wait_x() returns immediately; 30s is only a guard against a
+# wedged holder, not the expected wait.
+exec 9>"$LOCK" 2>/dev/null
+if am_root; then
+	flock -w 8 9 2>/dev/null || exit 0
+else
+	flock -w 30 9 2>/dev/null || exit 0
+fi
+
+hdmi_status() {
+	for f in /sys/class/drm/card*-HDMI-A-*/status; do
+		[ -e "$f" ] || continue
+		cat "$f" 2>/dev/null
+		return
+	done
+	echo disconnected
+}
+
+set_backlight() { # $1 = 4 (off) | 0 (on)
+	am_root || return 0	# sysfs is root-writable; the root service does this
+	for b in /sys/class/backlight/*/bl_power; do
+		[ -e "$b" ] || continue
+		echo "$1" > "$b" 2>/dev/null || true
+	done
+}
+
+if am_root; then
+	xdo() { su - "$USER_NAME" -s /bin/sh -c "export DISPLAY=:0 XAUTHORITY=$XAUTH; $*"; }
+	pwdo() { su - "$USER_NAME" -s /bin/sh -c "export XDG_RUNTIME_DIR=/run/user/$USER_UID; $*"; }
+else
+	xdo() { sh -c "export DISPLAY=:0 XAUTHORITY=$XAUTH; $*"; }
+	pwdo() { sh -c "export XDG_RUNTIME_DIR=/run/user/$USER_UID; $*"; }
+fi
+
+# The root service can start long before X does when the unit is booted with
+# HDMI already plugged in: wait up to ~120 s for the X socket in that case,
+# and return immediately for the in-session (user) call.
+wait_x() {
+	if ! am_root; then
+		[ -S /tmp/.X11-unix/X0 ]
+		return
+	fi
+	i=0
+	while [ "$i" -lt 240 ]; do
+		if [ -S /tmp/.X11-unix/X0 ] && xdo "xrandr --query" >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.5
+		i=$((i + 1))
+	done
+	return 1
+}
+
+wait_pw() {
+	i=0
+	while [ "$i" -lt 10 ]; do
+		if [ -S "/run/user/$USER_UID/bus" ] && pwdo "wpctl status" >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 0.5
+		i=$((i + 1))
+	done
+	return 1
+}
+
+sink_for_card() { # $1 = ALSA card number; prints wpctl sink id
+	ids=$(pwdo "wpctl status" 2>/dev/null | sed -n '/Sinks:/,/Sources:/p' \
+		| grep -oE '[0-9]+\.' | tr -d '.')
+	for id in $ids; do
+		card=$(pwdo "wpctl inspect $id" 2>/dev/null \
+			| sed -n 's/^[[:space:]]*alsa\.card = "\([0-9]*\)".*/\1/p' | head -n 1)
+		if [ "${card:-}" = "$1" ]; then
+			echo "$id"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Pick the best 4:3 HDMI mode that is an exact integer multiple of the 640x480
+# panel layout, so the whole desktop (i3bar, icons, OSK, dialogs) is simply
+# 2x/3x bigger instead of being re-laid-out in 640x480 pixels on a 1080p
+# signal.  Prints "<factor> <mode>", empty when the EDID has no such mode.
+pick_integer_mode() {
+	xdo "xrandr --query" 2>/dev/null | awk '
+		/^HDMI-1 connected/ { inhdmi = 1; next }
+		inhdmi && /^[^ \t]/ { inhdmi = 0 }
+		inhdmi && $1 ~ /^[0-9]+x[0-9]+$/ {
+			split($1, a, "x")
+			w = a[1]; h = a[2]
+			if (w % 640 == 0 && h % 480 == 0 && w / 640 == h / 480) {
+				k = w / 640
+				if (k >= 2 && k <= 4) print k, $1
+			}
+		}' | sort -rn | head -n 1
+}
+
+# Preferred (EDID native) HDMI mode, e.g. 1920x1080.
+pick_preferred_mode() {
+	xdo "xrandr --query" 2>/dev/null | awk '
+		/^HDMI-1 connected/ { inhdmi = 1; next }
+		inhdmi && /^[^ \t]/ { inhdmi = 0 }
+		inhdmi && $1 ~ /^[0-9]+x[0-9]+$/ && $2 ~ /\+/ { print $1; exit }'
+}
+
+apply_display() { # $1 = connected|disconnected
+	want="$1"
+	if ! wait_x; then
+		log "display: X not running, skipped ($want)"
+		return 1
+	fi
+	if [ "$want" = connected ]; then
+		case "$HDMI_MODE" in
+			double)
+				# Keep the monitor's native timing (1920x1080 = real 1080p
+				# signal) and let the display controller scale a smaller
+				# logical desktop up by an integer factor.  On a 1080p TV
+				# that is 960x540 at 2x: the 640x480 handheld UI keeps its
+				# proportions and looks right at TV distance, while the
+				# monitor still sees 1920x1080.
+				mode=$(pick_preferred_mode)
+				if [ -n "${mode:-}" ]; then
+					h=${mode#*x}
+					factor=$(awk -v h="$h" 'BEGIN { k = int(h / 540 + 0.5); if (k < 1) k = 1; print k }')
+					inv=$(awk -v k="$factor" 'BEGIN { printf "%.6f", 1 / k }')
+					xdo "xrandr --output HDMI-1 --mode $mode --scale ${inv}x${inv} --primary --output DSI-1 --off" >>"$LOG" 2>&1
+					log "display: $mode scaled ${factor}x (logical $(( ${mode%x*} / factor ))x$(( h / factor )))"
+				else
+					xdo "xrandr --output HDMI-1 --auto --primary --output DSI-1 --off" >>"$LOG" 2>&1
+					log "display: no preferred mode, native auto"
+				fi
+				;;
+			integer)
+				set -- $(pick_integer_mode)
+				factor="${1:-}"
+				mode="${2:-}"
+				if [ -n "$factor" ]; then
+					inv=$(awk -v k="$factor" 'BEGIN { printf "%.6f", 1 / k }')
+					xdo "xrandr --output HDMI-1 --mode $mode --scale ${inv}x${inv} --primary --output DSI-1 --off" >>"$LOG" 2>&1
+					log "display: integer scale ${factor}x ($mode)"
+				else
+					xdo "xrandr --output HDMI-1 --auto --primary --output DSI-1 --off" >>"$LOG" 2>&1
+					log "display: no integer 4:3 mode, native preferred"
+				fi
+				;;
+			native|auto)
+				# --auto alone keeps any earlier --scale transform, which is
+				# exactly how a "native" switch stayed at a 960x540 desktop.
+				# Reset the transform explicitly so the root really becomes
+				# the monitor's native 1920x1080.
+				xdo "xrandr --output HDMI-1 --auto --scale 1x1 --primary --output DSI-1 --off" >>"$LOG" 2>&1
+				log "display: native preferred mode (scale 1:1)"
+				;;
+			*)
+				xdo "xrandr --output HDMI-1 --mode $HDMI_MODE --scale 1x1 --primary --output DSI-1 --off" >>"$LOG" 2>&1
+				log "display: fixed mode $HDMI_MODE"
+				;;
+		esac
+		# Blank the panel only after HDMI really has a CRTC/mode, otherwise
+		# a failed mode set would leave both screens dark (the old script's
+		# backlight-only behaviour did exactly that).
+		if xdo "xrandr --query" 2>/dev/null | grep -qE '^HDMI-1 connected.*[0-9]+x[0-9]+\+'; then
+			set_backlight 4
+			log "display -> HDMI primary, panel off"
+		else
+			set_backlight 0
+			log "display: HDMI mode set FAILED, panel kept on"
+			return 1
+		fi
+	else
+		xdo "xrandr --output DSI-1 --auto --primary --output HDMI-1 --off" >>"$LOG" 2>&1
+		set_backlight 0
+		log "display -> panel primary, HDMI off"
+	fi
+	return 0
+}
+
+apply_audio() { # $1 = connected|disconnected
+	[ "$AUDIO_SWITCH" = yes ] || return 0
+	if ! wait_pw; then
+		log "audio: PipeWire not ready, skipped"
+		return 0
+	fi
+	if [ "$1" = connected ]; then
+		id=$(sink_for_card 1)
+		if [ -n "${id:-}" ]; then
+			pwdo "wpctl set-default $id; wpctl set-mute $id 0; wpctl set-volume $id 1.0" >/dev/null 2>&1
+			log "audio -> HDMI sink $id"
+		else
+			log "audio: HDMI sink not found"
+		fi
+	else
+		id=$(sink_for_card 0)
+		if [ -n "${id:-}" ]; then
+			pwdo "wpctl set-default $id; wpctl set-mute $id 0" >/dev/null 2>&1
+			log "audio -> codec sink $id"
+		else
+			log "audio: codec sink not found"
+		fi
+	fi
+}
+
+# A different root size means the running session's fontSize/icon/DPI
+# settings are stale.  X clients cannot resize their text/UI live, so the
+# only honest "every application adapts" is to restart the tty1 session and
+# let .xinitrc rebuild it from the new scale.  Display switching itself has
+# already happened, so the TV does not wait for the restart.
+#
+# The scale is remembered in /run so a udev burst does not restart twice; the
+# very first observation (boot) records the value without restarting.
+restart_session_if_scale_changed() {
+	am_root || return 0
+	# A157: standalone PPSSPP (or another fullscreen game session) asked us
+	# not to tear its X session down on HDMI hotplug; SDL follows the mode.
+	if [ -e /tmp/rg40xxv-no-scale-restart ]; then
+		log "UI scale restart skipped: emulator session owns the display"
+		return 0
+	fi
+	h=$(xdo "xdotool getdisplaygeometry" 2>/dev/null | awk '{print $2}')
+	case "${h:-}" in ''|*[!0-9]*) return 0 ;; esac
+	if [ "$h" -ge 720 ]; then new=2; else new=1; fi
+	# The running session tells us what it was built for: .xinitrc writes
+	# /tmp/rg40xxv-ui-scale through rg40xxv-ui-profile before i3 starts.
+	# Comparing the new display with that file (instead of a /run sample
+	# that is only written after the first hotplug) is what makes the very
+	# FIRST unplug restart too.  At boot the file is absent/1 and the
+	# service may run before X exists; both cases fall through harmlessly.
+	cur=$(cat /tmp/rg40xxv-ui-scale 2>/dev/null || true)
+	case "$cur" in 1|2) ;; *) return 0 ;; esac
+	[ "$cur" = "$new" ] && return 0
+	if ! pgrep -x Xorg >/dev/null 2>&1; then
+		return 0
+	fi
+	log "UI scale $cur -> $new: restarting the tty1 session"
+	systemctl restart getty@tty1.service >>"$LOG" 2>&1 || \
+		log "session restart failed"
+}
+
+case "${1:-apply}" in
+	connected|disconnected)
+		st="$1"
+		;;
+	*)
+		st=$(hdmi_status)
+		;;
+esac
+
+log "event: ${1:-apply} -> hdmi=$st mode=$HDMI_MODE audio=$AUDIO_SWITCH"
+apply_display "$st"
+apply_audio "$st"
+restart_session_if_scale_changed
+exit 0

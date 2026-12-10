@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+# rg40xxv-wiliwili - launch wiliwili and stop its render loop while its window
+# is not on screen (i3 workspace hidden / scratchpad).
+#
+# Why this exists (A106): wiliwili's borealis loop renders continuously even
+# when i3 has switched away from its workspace.  Measured on the device:
+# 40-48% of a core and 161MB RSS while the window reported Map State
+# "IsUnviewable" for over a minute; the UI thread never slept because the
+# desktop platform never tells borealis the app was deactivated (the Switch
+# build gets that from the home button, X11 does not).  Switching back resumed
+# instantly, so the whole process can simply be stopped with SIGSTOP while it
+# is off screen and continued with SIGCONT when it returns: 3 seconds stopped
+# advanced utime/stime by exactly 0 jiffies.
+#
+# This is a supervisor, not a replacement: it execs the normal launcher
+# (/usr/local/bin/wiliwili, which exports LIBVA_DRIVER_NAME) as a child and
+# only signals it, so video decode, audio, settings and resources are
+# untouched.  The window map state is re-read every 0.4s; the app is stopped
+# only after it has been seen viewable at least once, so a slow first map can
+# never freeze it during startup.
+#
+# Cleanup: on exit (or if the child dies) CONT is sent first, so an
+# accidentally stopped process can never be left behind.
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from Xlib import X, display
+
+LAUNCHER = "/usr/local/bin/wiliwili"
+POLL = 0.4
+
+
+def wiliwili_viewable(d):
+    """True when any WM_CLASS "wiliwili" window is on screen."""
+    stack = [d.screen().root]
+    while stack:
+        w = stack.pop()
+        try:
+            cls = w.get_wm_class()
+        except Exception:
+            cls = None
+        if cls and any(c.lower() == "wiliwili" for c in cls):
+            try:
+                if w.get_attributes().map_state == X.IsViewable:
+                    return True
+            except Exception:
+                pass
+        try:
+            stack.extend(w.query_tree().children)
+        except Exception:
+            pass
+    return False
+
+
+def _terminate(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def main():
+    # Turn TERM/INT/HUP into SystemExit so the finally block below always
+    # CONTs a stopped child and reaps it.  Plain SIGTERM would kill this
+    # process without running finally, possibly leaving wiliwili stopped.
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, _terminate)
+    try:
+        proc = subprocess.Popen([LAUNCHER] + sys.argv[1:])
+    except OSError as exc:
+        sys.stderr.write("rg40xxv-wiliwili: cannot start %s: %s\n"
+                         % (LAUNCHER, exc))
+        return 127
+
+    d = None
+    seen = False
+    stopped = False
+    try:
+        while True:
+            if proc.poll() is not None:
+                return proc.returncode
+            if d is None:
+                try:
+                    d = display.Display()
+                except Exception:
+                    time.sleep(1.0)
+                    continue
+            try:
+                viewable = wiliwili_viewable(d)
+            except Exception:
+                # X went away (session restart): drop the connection and retry.
+                try:
+                    d.close()
+                except Exception:
+                    pass
+                d = None
+                time.sleep(1.0)
+                continue
+
+            if viewable:
+                seen = True
+                if stopped:
+                    try:
+                        proc.send_signal(signal.SIGCONT)
+                    except OSError:
+                        pass
+                    stopped = False
+            elif seen and not stopped:
+                try:
+                    proc.send_signal(signal.SIGSTOP)
+                    stopped = True
+                except OSError:
+                    pass
+            time.sleep(POLL)
+    finally:
+        if stopped:
+            try:
+                proc.send_signal(signal.SIGCONT)
+            except OSError:
+                pass
+        # If we are exiting while the child still lives (SIGTERM at session
+        # end, crash path), take it down with us instead of waiting forever.
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        except Exception:
+            pass
+        if d is not None:
+            try:
+                d.close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

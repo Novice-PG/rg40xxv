@@ -1,0 +1,10 @@
+# RG40XXV: run the HDMI policy on DRM events (card0 has both
+# DSI-1 and HDMI-A-1).  The script itself decides what to do, and retries
+# until X is up, so this fires for boot-time and runtime hotplug alike.
+#
+# There are TWO event shapes on this stack: the DRM helper's hotplug emits a
+# KOBJ_CHANGE on the CARD device ("card0"), while connector uevents name
+# "card0-HDMI-A-1".  Match both, otherwise a kernel that only reports the
+# connector change would never start the policy on a physical plug.
+ACTION=="add|change", SUBSYSTEM=="drm", KERNEL=="card0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rg40xxv-hdmi.service"
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card0-*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rg40xxv-hdmi.service"

@@ -1,0 +1,102 @@
+#!/bin/sh
+# rg40xxv-desktop-layout - put the pcmanfm desktop window UNDER the i3 bar.
+#
+# Why this is a script instead of an i3 for_window rule: pcmanfm's desktop
+# window carries _NET_WM_WINDOW_TYPE_DESKTOP, which i3 deliberately does not
+# manage, so `for_window [class="Pcmanfm" title="^pcmanfm$"] resize/move`
+# never fires (measured: the window stays 1920x1080 at 0,0 while the rule is
+# loaded).  On the 640x480 panel the 23px bar happened to hide only empty
+# margin, but on a 1080p TV the first icon row ended up under the bar.
+#
+# The bar height is NOT known when this starts: i3 maps a 23px bar first and
+# only then relayouts it to the real height (48px with the 20pt HDMI font).
+# Reading it once therefore raced and left the desktop at y=23 under a 48px
+# bar, so the desktop covered the bottom half of the bar and every workspace
+# number/status reading looked "cut in half" (user report: "状态栏不稳定").
+# A bounded poll that exits after the height is stable for a second was not
+# enough either: i3bar can grow *after* that window (font cache/relayout on
+# the first session after a hotplug), and pcmanfm can recreate its desktop
+# window.  This therefore stays resident for the life of the session and
+# re-applies whenever the bar height OR the desktop geometry is wrong.
+[ -n "${DISPLAY:-}" ] || exit 0
+geom=$(xdotool getdisplaygeometry 2>/dev/null) || exit 0
+w=${geom%% *}
+h=${geom##* }
+case "${w}${h}" in *[!0-9]*) exit 0 ;; esac
+
+# Singleton for the life of one X server.  i3's exec children survive i3,
+# so every getty/HDMI restart used to start one more copy while the previous
+# ones kept running on the *new* :0 connection: measured four resident copies
+# after four restarts, all waking at 1 Hz and racing on the same desktop
+# geometry.  The lock lives in a directory this user owns; an earlier version
+# used /tmp and a root-created file made `exec 9>` fail, which exits a
+# non-interactive shell and silently disabled the script entirely.
+LOCK="${XDG_RUNTIME_DIR:-$HOME}/rg40xxv-desktop-layout.lock"
+exec 9>"$LOCK" 2>/dev/null || exit 0
+# The previous session's copy notices the X restart (Xorg pid changes) and
+# exits within a second, so waiting briefly is enough; a plain -n would let
+# the stale copy win and keep the old code alive forever.
+flock -w 3 9 2>/dev/null || exit 0
+
+# X server generation.  xdotool reconnects to whatever is on :0, so an old
+# copy looks healthy after a getty restart; the server pid is the identity
+# that actually changes.
+XSRV=$(pgrep -n -x Xorg 2>/dev/null || echo 0)
+
+bar_height() {
+	line=$(xwininfo -root -tree 2>/dev/null | grep -m1 'i3bar for output')
+	[ -n "$line" ] || { echo 23; return; }
+	g=$(printf '%s\n' "$line" | grep -oE '[0-9]+x[0-9]+\+[0-9]+\+[0-9]+' | head -n1)
+	[ -n "$g" ] || { echo 23; return; }
+	b=${g#*x}
+	echo "${b%%+*}"
+}
+
+apply() { # $1 = bar height
+	bar=$1
+	for id in $(xdotool search --class pcmanfm 2>/dev/null); do
+		case "$(xprop -id "$id" _NET_WM_WINDOW_TYPE 2>/dev/null)" in
+		*DESKTOP*)
+			# Only touch a window whose geometry is actually wrong:
+			# moving/resizing every second flickers the desktop.
+			cur=$(xwininfo -id "$id" 2>/dev/null)
+			cx=$(printf '%s\n' "$cur" | awk '/Absolute upper-left X:/{print $4}')
+			cy=$(printf '%s\n' "$cur" | awk '/Absolute upper-left Y:/{print $4}')
+			cw=$(printf '%s\n' "$cur" | awk '/Width:/{print $2}')
+			ch=$(printf '%s\n' "$cur" | awk '/Height:/{print $2}')
+			[ "$cx" = 0 ] && [ "$cy" = "$bar" ] && \
+				[ "$cw" = "$w" ] && [ "$ch" = "$((h - bar))" ] && continue
+			xdotool windowmove "$id" 0 "$bar" 2>/dev/null
+			xdotool windowsize "$id" "$w" "$((h - bar))" 2>/dev/null
+			;;
+		esac
+	done
+}
+
+# Resident for the session: 1 Hz is enough to follow i3bar relayouts and
+# pcmanfm window recreation without measurable CPU cost.  The display size
+# is re-read too: if this outlives an X session (it is started from a login
+# shell during debugging), a hotplug that only changes resolution must not
+# leave it sizing the desktop for the old screen.
+while :; do
+	# A new Xorg pid means the getty session restarted (or X crashed and
+	# came back).  Exit so the new session's i3 exec starts the *current*
+	# file; otherwise the old copy keeps the singleton lock forever and
+	# code changes never take effect.
+	if [ "$(pgrep -n -x Xorg 2>/dev/null || echo 0)" != "$XSRV" ]; then
+		exit 0
+	fi
+	geom=$(xdotool getdisplaygeometry 2>/dev/null)
+	if [ -n "$geom" ]; then
+		nw=${geom%% *}
+		nh=${geom##* }
+		case "${nw}${nh}" in
+		*[!0-9]*) ;;
+		*) w=$nw; h=$nh ;;
+		esac
+	fi
+	bar=$(bar_height)
+	case "${bar:-}" in ''|*[!0-9]*) bar=23 ;; esac
+	apply "$bar"
+	sleep 1
+done

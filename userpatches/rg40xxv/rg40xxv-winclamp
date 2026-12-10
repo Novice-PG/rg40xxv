@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-winclamp - keep X windows inside the visible work area.
+
+The RG40XXV has two very different outputs: the 640x480 panel and a 1080p
+HDMI screen.  Windows must be clamped and the pcmanfm desktop must stay
+behind every other window on BOTH, so the geometry is read at runtime
+instead of being baked in (an earlier revision was panel-only).
+
+Why clamping is needed at all: some dialogs compute a wider natural size
+than the screen (Firefox's quit confirmation measured 676px on the panel)
+and i3 centres floating windows, so BOTH edges land off-screen and the
+buttons become unreachable without a mouse (real-device report).
+
+Subscribe to i3 window events; whenever a window is mapped or moved and
+sticks out of the work area, shrink it to fit if needed, then move it back
+inside.
+
+Exemptions:
+  * pcmanfm is deliberately sized to fill the desktop under the i3 bar;
+  * fullscreen windows are left alone.
+
+It also owns A28, "keep the desktop behind normal windows": i3 stacks the
+pcmanfm desktop window like a normal client, so after a focus change it can
+end up ON TOP of every application (real-device report under HDMI:
+Firefox was focused and correctly sized but the wallpaper was painted over
+it).  The desktop frame is therefore lowered on every i3 window event and
+from a slow timer.
+
+The daemon outlives X: it is started by i3 at session start but reparented
+to init, so a getty/HDMI session restart leaves the process alive with a
+dead X connection.  It used to keep using that dead connection ("Display
+connection closed by server" 60x/s) and stopped lowering the desktop, which
+is exactly how the wallpaper ended up over Firefox.  _xdpy() now validates
+the cached connection and reconnects; if the *server* is gone the daemon
+exits so the next session's i3 exec starts the current file.
+"""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from Xlib import X, display
+
+# Runtime work area.  Neither the output size nor the bar height is fixed:
+# panel = 640x480 + 24px bar, HDMI = 1920x1080 + 48px bar.  Refreshed at
+# most twice a second so a hotplug is picked up without a session restart.
+GEOM = {"w": 640, "h": 480, "bar": 23, "t": 0.0}
+
+
+def work_geom():
+    """Return the cached GEOM, refreshing it from the live X server."""
+    now = time.time()
+    if now - GEOM["t"] < 0.5:
+        return GEOM
+    w, h = GEOM["w"], GEOM["h"]
+    try:
+        out = subprocess.run(["xdotool", "getdisplaygeometry"],
+                             capture_output=True, text=True, timeout=3).stdout
+        parts = out.split()
+        w, h = int(parts[0]), int(parts[1])
+    except Exception:
+        pass
+    bar = 23
+    try:
+        out = subprocess.run(["xwininfo", "-root", "-tree"],
+                             capture_output=True, text=True, timeout=3).stdout
+        for line in out.splitlines():
+            if "i3bar for output" in line:
+                m = re.search(r"\s(\d+)x(\d+)\+", line)
+                if m:
+                    bar = int(m.group(2))
+                    break
+    except Exception:
+        pass
+    if not (0 < bar < h):
+        bar = 23
+    GEOM.update(w=max(1, w), h=max(1, h), bar=bar, t=now)
+    return GEOM
+
+
+WORK_Y = 23                 # kept for compatibility; use work_geom()["bar"]
+WORK_H = 480 - 23
+EXCLUDE_CLASSES = {"Pcmanfm", "i3bar"}
+EXCLUDE_TYPES = {"dockarea"}
+PIDFILE = "/tmp/rg40xxv-winclamp.pid"
+
+
+LOG = "/tmp/rg40xxv-winclamp.log"
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as fh:
+            fh.write("%.1f %s\n" % (time.time(), msg))
+    except Exception:
+        pass
+
+
+def run(cmd):
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
+# ---- A28: keep the desktop behind normal windows -----------------------
+# i3 keeps every frame as a direct child of the root window, and the
+# desktop client sits exactly one level below the frame that holds it.
+# The bottom-most root child (i3's own 640x480 frame) is IsUnMapped, so
+# pushing the desktop to the absolute bottom hides nothing behind it -
+# measured on hardware, not assumed.
+_ATOMS = {}
+_DESK = {"frame": None}
+_local = threading.local()
+
+
+def _xdpy():
+    """One X connection per thread, reopened if X restarted underneath us.
+
+    python3-xlib connections are not thread-safe.  The cached connection is
+    probed with a cheap round trip and dropped if the server is gone.
+    """
+    d = getattr(_local, "d", None)
+    if d is not None:
+        try:
+            d.get_input_focus()
+            return d
+        except Exception:
+            try:
+                d.close()
+            except Exception:
+                pass
+            _local.d = None
+    d = display.Display()
+    _local.d = d
+    # Atom ids belong to the server that assigned them.  They survive a
+    # reconnect in this dict, so a new X server could hand out different
+    # ids and _is_desktop() would then test the wrong property (silently:
+    # no desktop frame found, wallpaper stays on top).  Re-intern on every
+    # new connection; the cost is two round trips once per session.
+    _ATOMS.clear()
+    return d
+
+
+def _x_alive():
+    """True when an X server is still listening on $DISPLAY."""
+    try:
+        d = display.Display()
+        d.close()
+        return True
+    except Exception:
+        return False
+
+
+def _exit_if_x_gone(where):
+    """A dead X server means the getty session restarted.
+
+    Exiting lets the new session's i3 exec start this daemon again, running
+    the current file at the current session's scale.  Retrying forever kept
+    the *old* process (and its flock singleton) alive across sessions, so
+    the newly exec'd copy always lost the lock and fixes/scale changes
+    never took effect until a reboot.
+    """
+    if _x_alive():
+        return
+    log("%s: X server is gone, exiting for the next session" % where)
+    os._exit(0)
+
+
+def _is_desktop(d, w):
+    key = "type"
+    if key not in _ATOMS:
+        _ATOMS["type"] = d.intern_atom("_NET_WM_WINDOW_TYPE")
+        _ATOMS["desktop"] = d.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")
+    try:
+        p = w.get_full_property(_ATOMS["type"], X.AnyPropertyType)
+    except Exception:
+        return False
+    return bool(p and p.value and len(p.value)
+                and p.value[0] == _ATOMS["desktop"])
+
+
+def _find_desktop_frame(d, root):
+    """The *root child* that holds the _NET_WM_WINDOW_TYPE_DESKTOP window."""
+    try:
+        kids = root.query_tree().children
+    except Exception:
+        return None
+    for k in kids:
+        if _is_desktop(d, k):
+            return k
+        try:
+            subs = k.query_tree().children
+        except Exception:
+            continue
+        for s in subs:
+            if _is_desktop(d, s):
+                return k
+    return None
+
+
+def ensure_desktop_behind():
+    """Push the pcmanfm desktop back to the bottom of the X stack.
+
+    Lowering it once is not enough: i3 re-stacks the desktop above every
+    tiled window on each focus/map event, so this runs on every i3 window
+    event *and* from a slow timer (events we never see).  The result is
+    cached: one X round trip per pass, a restack only when it is needed.
+    """
+    try:
+        d = _xdpy()
+        root = d.screen().root
+        kids = root.query_tree().children
+        if not kids:
+            return
+        frame = _DESK["frame"]
+        if frame is None or not any(k.id == frame for k in kids):
+            f = _find_desktop_frame(d, root)
+            frame = f.id if f is not None else None
+            _DESK["frame"] = frame
+            if frame is None:
+                return
+        # XQueryTree lists children bottom-to-top - measured on hardware,
+        # stack_mode Below lands on index 0 and Above on the last index -
+        # so index 0 *is* the bottom.  The early-out was first written the
+        # other way round (kids[-1]) which made every tick believe the
+        # desktop was still on top: it logged a lowering 4x/second and
+        # issued a pointless restack each time.
+        if kids[0].id == frame:
+            return                       # already at the very bottom
+        d.create_resource_object("window", frame).configure(stack_mode=X.Below)
+        d.flush()
+        log("deskbg: lowered 0x%x" % frame)
+    except Exception as e:
+        _DESK["frame"] = None             # frame vanished: derive again
+        log("deskbg fail: %s" % e)
+
+
+def _deskbg_timer(interval):
+    while True:
+        ensure_desktop_behind()
+        time.sleep(interval)
+
+
+def stack_watcher():
+    """React to the stack change itself, not to the next timer tick.
+
+    (A10) The timer can only ever be one period late, and a pass stretches
+    when i3 is busy issuing ConfigureWindows: with a 15ms period the desktop
+    still measured 23-29ms on top after a keyboard close - enough for a
+    20fps recording to catch a black frame.  This connection had no root
+    event mask at all; selecting SubstructureNotify makes the server report
+    ConfigureNotify for a frame the moment i3 re-stacks it.  Measured on
+    hardware: the raise event arrives in the same millisecond as the raise
+    and our pass runs ~1ms later, so the dark window closes before the panel
+    refreshes.
+
+    The thread owns its connection (python-xlib connections are not
+    thread-safe, so _xdpy() gives it its own).  Events caused by our own
+    lowering are harmless: X sends nothing when a stacking request changes
+    nothing, so the loop settles instead of spinning - confirmed by the
+    probe, which saw exactly two ConfigureNotify per operation (i3's raise
+    and our response) and none for the no-op pass that follows.
+    """
+    log("watcher: listening for stack changes")
+    while True:
+        try:
+            d = _xdpy()                 # reconnects if X restarted
+            root = d.screen().root
+            root.change_attributes(event_mask=X.SubstructureNotifyMask)
+            d.flush()
+            while True:
+                d.next_event()          # blocks until something changes
+                ensure_desktop_behind()
+        except Exception as exc:
+            log("watcher: %s (reconnecting)" % exc)
+            try:
+                _local.d.close()
+            except Exception:
+                pass
+            _local.d = None
+            _exit_if_x_gone("watcher")
+            time.sleep(0.5)             # i3/IPC hiccup: back off, retry
+
+
+def _frame_of_client(root, wid):
+    """The root child (i3's frame) that holds client window `wid`.
+
+    Same one-level walk _find_desktop_frame() uses: every i3 frame is a
+    direct child of root and its client sits exactly one level below it.
+    """
+    for k in root.query_tree().children:
+        if k.id == wid:
+            return k
+        try:
+            subs = k.query_tree().children
+        except Exception:
+            continue
+        for s in subs:
+            if s.id == wid:
+                return k
+    return None
+
+
+# rg40xxv-titlebtn paints the titlebar buttons as root children and raises
+# them; they are the only thing that has to stay above a floating window.
+# Their size follows the UI scale (16px panel / 32px HDMI), so it is read
+# per call instead of frozen at import time.
+def _btn_size():
+    try:
+        with open("/tmp/rg40xxv-ui-scale") as fh:
+            v = int(fh.read().strip())
+    except Exception:
+        v = 1
+    if not (1 <= v <= 3):
+        v = 1
+    return 16 * v
+
+
+def ensure_floating_above(c):
+    """Lift a freshly mapped floating window out of the stack's basement.
+
+    (A12) i3 does not put a new floating window on top of the tiled ones -
+    it inserts it *directly above the desktop frame*, wherever that frame
+    happens to be.  Measured: with the desktop at index 0 (A28 keeps it
+    there) the dialog's frame landed at index 1/2, i.e. underneath the
+    tiled window's frame at index 31, so the user saw nothing at all of
+    the dialog - only three orphan titlebar buttons floating over the
+    xterm.  Same dialog, A28 parked: index 33, above the tiled frame, fully
+    visible.  Nothing ever brings it back up, because i3 never restacks
+    that window again.
+
+    X stacking is ours to set, so re-establish it here: move the frame to
+    just below the lowest titlebar button, which puts it above every
+    painted window that is not a button.  Sitting *below* the buttons is
+    deliberate - raising it to the very top would bury its own close
+    button, and the buttons are separate X windows.
+    """
+    props = c.get("window_properties") or {}
+    if (props.get("class") or "") in EXCLUDE_CLASSES:
+        return
+    if (c.get("type") or "") in EXCLUDE_TYPES:
+        return
+    if c.get("fullscreen_mode"):
+        return
+    if (c.get("floating") or "none") == "none":
+        return                      # tiled window: where it sits is correct
+    wid = c.get("window")
+    if not wid:
+        return
+    try:
+        d = _xdpy()
+        root = d.screen().root
+        kids = root.query_tree().children
+        frame = _frame_of_client(root, wid)
+        if frame is None:
+            return                  # not mapped into a frame yet
+        idx = next((i for i, k in enumerate(kids) if k.id == frame.id), None)
+        if idx is None:
+            return
+        floor = None                # index of the bottom-most titlebtn button
+        for i, k in enumerate(kids):     # children come back bottom -> top
+            try:
+                g = k.get_geometry()
+                vis = k.get_attributes().map_state == X.IsViewable
+            except Exception:
+                continue
+            if (g.width, g.height) == (_btn_size(), _btn_size()) and vis:
+                floor = i
+                break
+        if floor is not None:
+            if idx >= floor:
+                return              # already above every button: visible
+            frame.configure(stack_mode=X.Below, sibling=kids[floor].id)
+        elif idx == len(kids) - 1:
+            return                  # no buttons yet, already topmost
+        else:
+            frame.configure(stack_mode=X.Above)
+        d.flush()
+        log("raise: floating frame 0x%x idx %d -> %s"
+            % (frame.id, idx, ("below btn %d" % floor) if floor is not None
+               else "top"))
+    except Exception as e:
+        log("raise fail: %s" % e)
+
+
+def clamp(c):
+    props = c.get("window_properties") or {}
+    if (props.get("class") or "") in EXCLUDE_CLASSES:
+        log("skip exclude %s" % props.get("class"))
+        return
+    if (c.get("type") or "") in EXCLUDE_TYPES:
+        log("skip type %s" % c.get("type"))
+        return
+    if c.get("fullscreen_mode"):
+        return
+    wid = c.get("window")
+    if not wid:
+        return
+    r = c.get("rect") or {}
+    try:
+        fx, fy, fw, fh = r["x"], r["y"], r["width"], r["height"]
+    except KeyError:
+        return
+
+    # (A12) Two coordinate spaces, and the code used to mix them.  i3's
+    # `rect` is the FRAME: it already contains the window border and the
+    # 22px titlebar, so "y >= 23" is a statement about where the titlebar
+    # has to be.  xdotool windowsize/windowmove address the CLIENT window
+    # that i3 reparents inside that frame.  Feeding frame numbers to the
+    # client put the frame at y = 23 - 22 = 1 on a top-clamp (titlebar
+    # under the bar, titlebtn's buttons painted at y=4 inside the status
+    # bar) and at x = -2 on a left-clamp - both measured on hardware.
+    # window_rect is the client rect *relative to the frame*, so its x/y
+    # are exactly the offsets that convert one space into the other.
+    wr = c.get("window_rect") or {}
+    ox = wr.get("x", 0)                      # left border
+    oy = wr.get("y", 0)                      # top border + titlebar
+    cw = wr.get("width", max(1, fw - ox))    # client size
+    ch = wr.get("height", max(1, fh - oy))
+    px = max(0, fw - ox - cw)                # right border
+    py = max(0, fh - oy - ch)                # bottom border
+    log("evt win=%s frame=%d,%d %dx%d client=%d,%d %dx%d (off %d,%d %d,%d)"
+        % (hex(wid), fx, fy, fw, fh, fx + ox, fy + oy, cw, ch, ox, oy, px, py))
+
+    # --- size: still decided in frame space, because the frame is the
+    # thing that has to fit the panel.  Only the client is resized; the
+    # borders come back on their own.
+    nfw, nfh, ncw, nch = fw, fh, cw, ch
+    g = work_geom()
+    work_h = g["h"] - g["bar"]
+    if nfw > g["w"]:
+        ncw = max(1, g["w"] - (ox + px))
+        nfw = ncw + ox + px
+    if nfh > work_h:            # decoration + content must fit the work area
+        nch = max(1, work_h - (oy + py))
+        nfh = nch + oy + py
+    if (ncw, nch) != (cw, ch):
+        # xdotool winsize talks to the client directly; if the client
+        # refuses (minimum size hint) we still clamp the position below,
+        # which is enough to keep the left/top edge reachable.
+        log("resize %s client %dx%d -> %dx%d (frame %dx%d -> %dx%d)"
+            % (hex(wid), cw, ch, ncw, nch, fw, fh, nfw, nfh))
+        run(["xdotool", "windowsize", hex(wid), str(ncw), str(nch)])
+        cw, ch, fw, fh = ncw, nch, nfw, nfh
+
+    # --- position: clamp the frame, then hand i3 the client address that
+    # puts the frame where we want it (client = frame + offset).
+    nfx, nfy = fx, fy
+    if fx < 0:
+        nfx = 0
+    elif fx + fw > g["w"]:
+        nfx = max(0, g["w"] - fw)
+    if fy < g["bar"]:            # never under the bar: keeps the titlebar visible
+        nfy = g["bar"]
+    elif fy + fh > g["h"]:
+        nfy = max(g["bar"], g["h"] - fh)
+
+    if (nfx, nfy) != (fx, fy):
+        log("move %s frame %d,%d -> %d,%d  client -> %d,%d"
+            % (hex(wid), fx, fy, nfx, nfy, nfx + ox, nfy + oy))
+        run(["xdotool", "windowmove", hex(wid), str(nfx + ox), str(nfy + oy)])
+
+
+def event_loop():
+    while True:
+        try:
+            proc = subprocess.Popen(
+                ["i3-msg", "-t", "subscribe", "-m", '["window"]'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                # i3-msg -m subscribe prints ONLY the payload ({"change":
+                # "new", "container": {...}}) - there is no "event" field,
+                # that one exists only in the raw IPC stream.
+                # A28 runs on *every* change (focus included): a focus
+                # switch is exactly when i3 re-stacks the desktop on top.
+                ensure_desktop_behind()
+                if ev.get("change") not in ("new", "move"):
+                    continue
+                log("change=%s" % ev.get("change"))
+                cont = ev.get("container") or {}
+                clamp(cont)
+                # (A12) after the geometry is right, make sure the window
+                # is actually *on screen*: i3 parked it below the tiled
+                # frame, right above the desktop it just mapped over.
+                ensure_floating_above(cont)
+            proc.wait()
+        except Exception:
+            pass
+        _exit_if_x_gone("event loop")
+        time.sleep(1)   # i3 went away or the pipe broke: reconnect
+
+
+def main():
+    # This daemon survives the X/getty session it was started from; never let
+    # the old i3's IPC socket variable pin it to a socket that no longer
+    # exists (see the titlebtn/session-restart note above).
+    os.environ.pop("I3SOCK", None)
+    # Singleton guard: a second instance would double-move windows.
+    # The fd must stay open - flock() is released together with its
+    # descriptor, so closing it here made every i3 restart start a
+    # second clamp daemon (buttons/doubling bug found in A22 testing).
+    #
+    # (A10) Opening it with O_CREAT straight away is a trap: /tmp is sticky,
+    # and O_CREAT on a file this process does not own is refused with EACCES
+    # *even for root* (measured), so a daemon started from a root shell used
+    # to exit 0 on the assumption that another instance was holding the lock
+    # - when in fact nothing was clamping the desktop at all.  So: open the
+    # file as it is first, only create it when it is really missing, and fall
+    # back to a chmod of a stale file owned by the other account.
+    fd = None
+    try:
+        fd = os.open(PIDFILE, os.O_RDWR)
+    except OSError:
+        pass
+    if fd is None:
+        try:
+            fd = os.open(PIDFILE, os.O_CREAT | os.O_RDWR, 0o666)
+        except OSError:
+            try:
+                os.chmod(PIDFILE, 0o666)     # stale, owned by the other user
+            except OSError:
+                return 0
+            try:
+                fd = os.open(PIDFILE, os.O_RDWR)
+            except OSError:
+                return 0
+    try:
+        os.chmod(PIDFILE, 0o666)             # the other account may take over
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    # Truncate first: the file is opened without O_TRUNC and reused after a
+    # restart, so the pid used to be appended to the previous one ("12311232").
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, str(os.getpid()).encode())
+
+    # The watcher reacts in ~1ms to every stacking change (SubstructureNotify
+    # on root covers restack, map, unmap and destroy), and the event loop
+    # also lowers on every i3 window event, so the timer is only a backstop
+    # for events nobody saw (a root mask that did not stick, an X restart).
+    # It used to run at 0.015s - 66 XQueryTree round trips per second, which
+    # measured 9-20% CPU for a daemon that is idle 99.99% of the time.  A
+    # 0.5s backstop costs two queries per second and cannot be noticed: the
+    # watcher is what closes the dark frame, not this thread.
+    threading.Thread(target=_deskbg_timer, args=(0.5,),
+                     daemon=True).start()
+    threading.Thread(target=stack_watcher, daemon=True).start()
+    ensure_desktop_behind()
+    event_loop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

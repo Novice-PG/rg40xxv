@@ -1,0 +1,36 @@
+#!/bin/sh
+# rg40xxv: enable panel backlight early in initramfs so Plymouth splash
+# (started by scripts/init-premount/plymouth) is actually visible.
+# DT has no brightness-default-level, so pwm-bl probes at level 0 and the
+# backlight only gets restored much later by systemd-backlight@.service.
+# 2026-10-06: added /run logging (copied out by init-bottom/zz-plylog).
+
+PREREQ="udev"
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "$1" in
+	prereqs)
+		prereqs
+		exit 0
+		;;
+esac
+
+LOG=/run/initrd-bl.log
+{
+	echo "=== backlight init-top ran: $(date 2>/dev/null || echo nodate)"
+	echo "devices: $(ls /sys/class/backlight/ 2>&1)"
+	echo "before: $(cat /sys/class/backlight/*/brightness 2>/dev/null)"
+} > "$LOG" 2>/dev/null
+
+for B in /sys/class/backlight/*/brightness; do
+	[ -e "$B" ] || continue
+	echo 1250 > "$B" 2>/dev/null || true
+done
+
+echo "after: $(cat /sys/class/backlight/*/brightness 2>/dev/null)" >> "$LOG" 2>/dev/null
+
+exit 0

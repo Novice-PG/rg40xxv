@@ -1,0 +1,11 @@
+# A62: the boot menu runs as anbernic (login shell on tty1) and must be
+# able to hand the gamepad between itself (direct evdev) and gp2kb (uinput
+# keyboard/mouse for i3), plus power off/reboot.  Exact commands only.
+anbernic ALL=(root) NOPASSWD: /usr/bin/systemctl start rg40xxv-gp2kb.service
+anbernic ALL=(root) NOPASSWD: /usr/bin/systemctl stop rg40xxv-gp2kb.service
+anbernic ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
+anbernic ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff
+# A142: force fbcon to repaint tty1 after Xorg/RetroArch (KMS) exits,
+# otherwise the menu runs invisibly behind the app's last frame.
+anbernic ALL=(root) NOPASSWD: /usr/local/bin/rg40xxv-console-restore
+anbernic ALL=(root) NOPASSWD: /usr/bin/systemctl restart getty@tty1.service

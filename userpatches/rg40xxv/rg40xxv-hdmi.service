@@ -1,0 +1,15 @@
+[Unit]
+Description=RG40XXV HDMI hotplug policy (external-first)
+After=systemd-udevd.service
+# No [Install]: started on demand by the udev rule via SYSTEMD_WANTS.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rg40xxv-hdmi apply
+# (A133) Must cover the script's own boot-time wait: wait_x() polls for the
+# X socket for up to 120 s (the udev unit can fire long before startx when
+# HDMI is plugged in at boot), plus up to 8 s on the lock and 5 s on
+# PipeWire.  The old 60 s killed the root instance mid-wait, so the "wait
+# for X" fallback could never do its job on a slow SD boot - exactly when
+# it exists.  180 s leaves the script's own bounds intact.
+TimeoutStartSec=180

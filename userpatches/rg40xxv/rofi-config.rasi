@@ -1,0 +1,13 @@
+configuration {
+    /* (h) 应用列表 rofi —— 全局默认(仅 configuration，不带颜色)：
+     * 配色永远来自 ~/.config/rofi/config.rasi(rg40xxv-theme 生成，
+     * 跟随昼/夜)，两份文件只在 configuration 字典层合并(用户覆盖)，
+     * 避免跨文件选择器合并语义的不确定性。 */
+    modi: "drun,run";
+    show-icons: true;
+    font: "Sans 15";
+    lines: 9;
+    matching: "fuzzy";
+    sort: true;
+    terminal: "";
+}

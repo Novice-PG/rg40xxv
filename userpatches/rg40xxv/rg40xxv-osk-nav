@@ -1,0 +1,463 @@
+#!/usr/bin/python3
+# RG40XXV: discrete d-pad navigation of the on-screen keyboard.
+#
+# Why this exists: the d-pad used to be a free-running mouse stick
+# (5 px per 10 ms tick = 500 px/s), so picking a key on a 640 px wide
+# keyboard was a matter of luck.  The requirement is "十字键可以按十字键
+# 移动来选择字母" - one press, one key - so this helper owns the pointer
+# while the OSK is up and warps it onto the centre of the next key.
+#
+# Division of labour, all of it baked into the image:
+#   rg40xxv-kbd-toggle   starts xvkbd and drops /tmp/rg40xxv-osk
+#   rg40xxv-gp2kb        while that flag exists: the d-pad is ignored (no
+#                        more free pointer motion) and A becomes a left
+#                        click, which is what types the selected key
+#   rg40xxv-osk-nav      (this script - runs inside the i3 session, where
+#                        DISPLAY/XAUTHORITY already exist, and as user
+#                        anbernic, which is in the "input" group) reads
+#                        the same evdev node: evdev is not an exclusive
+#                        open, so both processes see every event.  It
+#                        parses the REAL key geometry out of
+#                        `xwininfo -root -tree` - nothing is hardcoded -
+#                        and warps the pointer with `xdotool mousemove
+#                        --sync`.  The warp is what makes the Xaw Command
+#                        highlight the key, so what the user sees as the
+#                        selection IS the key that A will click.
+#
+# Grid is re-read every time the flag appears, so retuning the layout in
+# XVkbd-rg40xxv does not require touching this file.
+
+import fcntl
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+from evdev import InputDevice, ecodes, list_devices
+
+FLAG = "/tmp/rg40xxv-osk"
+PAD_NAME = "H700 Gamepad"
+LOG = "/tmp/rg40xxv-osk-nav.log"
+LOCK = "/tmp/rg40xxv-osk-nav.lock"
+
+DPAD = {544: "up", 545: "down", 546: "left", 547: "right"}
+REPEAT_DELAY = 0.35   # hold this long before auto-repeat starts
+REPEAT_RATE = 0.10    # and then one key per 100 ms
+TICK = 0.05
+# While the keyboard is up the grid is re-parsed this often so a layout the
+# OSK renders late (or a re-render) can never leave us stepping a stale one.
+# `xwininfo -root -tree` costs 8ms here but the parse of ~90 windows is what
+# shows up on the meter: 1s measured 2.2% CPU, 2s halves that.  Correctness
+# does not wait for this timer - do_step() re-reads on the spot when a
+# vertical press cannot move, so the A31 self-heal is immediate.
+GRID_REFRESH = 2.0
+GRID_MIN_ROWS = 4      # the keyboard always draws 6 rows (spec); fewer than
+                       # this means we caught the window mid-map, not a layout
+PARTIAL_GRACE = 2.0    # how long a short parse is retried before accepting it
+_GRID_SHAPE = None    # last logged parse, so refreshes do not spam the log
+_GRID_GEOM = None
+_PARTIAL_SINCE = None  # when a short parse started being retried
+_PARTIAL_OK_SHAPE = None  # row shape accepted after PARTIAL_GRACE (A130)
+_SEEN_OTHER = set()   # non-d-pad key codes already reported (logged once)
+
+# absolute geometry of a window as printed by xwininfo -root -tree:
+#   641x26  +100+351  +  101+351   ->  requested size, then current+frame
+GEO = re.compile(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)")
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as fh:
+            fh.write("%.3f %s\n" % (time.time(), msg))
+    except Exception:
+        pass
+
+
+def acquire_lock():
+    """Hold an exclusive non-blocking lock for the lifetime of this process.
+
+    Returns the open file object (which must stay referenced, or the lock is
+    released when it is garbage collected) or None if another instance
+    already holds it.  flock is released by the kernel when we die, so a
+    crashed instance never leaves a stale lock behind - unlike a pidfile,
+    which would have to be cleaned up by hand.
+    """
+    try:
+        # O_CREAT|O_RDWR, NOT open(..., "w"): "w" truncates before the lock is
+        # even tried, so a second instance that fails to flock still wipes the
+        # live owner's pid out of the file.  Truncate only after we own it.
+        fh = os.fdopen(os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o644), "r+")
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (IOError, OSError):
+            fh.close()
+            return None
+        fh.seek(0)
+        fh.truncate()
+        fh.write("%d\n" % os.getpid())
+        fh.flush()
+        return fh
+    except (IOError, OSError):
+        return None
+
+
+def find_pad():
+    # RG40XXV_PAD overrides the device to open. Nothing in normal use sets
+    # it; it exists so the stepping can be driven from a uinput stub when
+    # nobody is holding the handheld (the name match below would otherwise
+    # always pick the real pad, and the real pad sends nothing on its own).
+    forced = os.environ.get("RG40XXV_PAD")
+    if forced:
+        log("forced pad %s" % forced)
+        while True:
+            try:
+                return InputDevice(forced)
+            except OSError:
+                time.sleep(1)
+    for path in sorted(list_devices()):
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == PAD_NAME:
+            return dev
+        dev.close()
+    return None
+
+
+def read_grid():
+    """Return rows of keys as (cx, cy) screen centres, or None if the
+    xvkbd window cannot be parsed right now."""
+    global _GRID_SHAPE, _GRID_GEOM
+    try:
+        out = subprocess.run(["xwininfo", "-root", "-tree"],
+                             capture_output=True, text=True, timeout=5)
+        lines = out.stdout.splitlines()
+    except Exception as exc:
+        log("xwininfo failed: %r" % (exc,))
+        return None
+
+    start, base = None, 0
+    kb_w = 0
+    for i, line in enumerate(lines):
+        if "xvkbd - Virtual Keyboard" in line:
+            start = i
+            base = len(line) - len(line.lstrip())
+            m = GEO.search(line)
+            if m:
+                kb_w = int(m.group(1))
+            break
+    if start is None:
+        return None
+
+    # stop at the next window at or above the xvkbd window's indent
+    sub = lines[start + 1:]
+    stop = len(sub)
+    for j, line in enumerate(sub):
+        if line.strip() and (len(line) - len(line.lstrip())) <= base:
+            stop = j
+            break
+    sub = sub[:stop]
+
+    nodes = []  # (indent, width, height, abs_x, abs_y)
+    for line in sub:
+        m = GEO.search(line)
+        if m:
+            nodes.append((len(line) - len(line.lstrip()),
+                          int(m.group(1)), int(m.group(2)),
+                          int(m.group(5)), int(m.group(6))))
+
+    children = {}
+    for k in range(len(nodes)):
+        for j in range(k - 1, -1, -1):
+            if nodes[j][0] < nodes[k][0]:
+                children.setdefault(j, []).append(k)
+                break
+
+    rows = []
+    for k, node in enumerate(nodes):
+        kids = children.get(k)
+        # a row form is exactly as wide as the keyboard itself; a key is
+        # much narrower.  The width used to be hardcoded 600..650, which
+        # locked d-pad navigation out as soon as the board widened on HDMI.
+        if not kids:
+            continue
+        if kb_w and not (kb_w - 8 <= node[1] <= kb_w + 8):
+            continue
+        if not kb_w and not (600 <= node[1] <= 650):
+            continue
+        keys = sorted(((nodes[c][3], nodes[c][4], nodes[c][1], nodes[c][2])
+                       for c in kids), key=lambda t: t[0])
+        rows.append([(x + w // 2, y + h // 2) for x, y, w, h in keys])
+    rows.sort(key=lambda r: r[0][1])
+    if not rows:
+        return None
+    # A short parse is almost always the OSK caught mid-map (A31: that is the
+    # state where the d-pad can only move sideways along the one row we did
+    # find).  Retry it fast rather than adopt it - but only for a couple of
+    # seconds, so a future layout with fewer rows can never lock nav out.
+    #
+    # (A130) Acceptance is keyed by the row SHAPE, not a session-sticky bool.
+    # The old `_PARTIAL_OK` was a module global that survived the keyboard
+    # closing, so once any short parse had been accepted, the NEXT keyboard
+    # open adopted its first short parse (the mid-map one) at once, skipping
+    # the grace wait entirely.  Remembering the shape still lets a layout that
+    # is legitimately short (fewer than GRID_MIN_ROWS rows) skip the wait on
+    # every later open, while a transient mid-map shape has to wait again.
+    global _PARTIAL_SINCE, _PARTIAL_OK_SHAPE
+    shape = tuple(len(r) for r in rows)
+    if len(rows) < GRID_MIN_ROWS:
+        now = time.monotonic()
+        if shape == _PARTIAL_OK_SHAPE:
+            pass            # already accepted: keep serving this layout
+        elif _PARTIAL_SINCE is None:
+            _PARTIAL_SINCE = now
+            log("partial grid rows=%d - waiting for the full keyboard"
+                % len(rows))
+            return None
+        elif now - _PARTIAL_SINCE < PARTIAL_GRACE:
+            return None
+        else:
+            log("still partial after %.1fs, accepting rows=%d"
+                % (PARTIAL_GRACE, len(rows)))
+            _PARTIAL_SINCE = None
+            _PARTIAL_OK_SHAPE = shape
+    else:
+        _PARTIAL_SINCE = None
+        _PARTIAL_OK_SHAPE = None
+    # Log only when the parse actually changes: the caller now re-reads the
+    # grid while the keyboard is up (A31), and an unchanged shape every
+    # couple of seconds would bury the interesting lines.
+    geom = [[(x, y) for x, y in row] for row in rows]
+    shape_l = list(shape)
+    if shape_l != _GRID_SHAPE or geom != _GRID_GEOM:
+        log("grid: %s" % (shape_l,))
+        log("geom: %s" % (geom,))
+        _GRID_SHAPE, _GRID_GEOM = shape_l, geom
+    return rows
+
+
+def do_step(grid, sel, d):
+    """One move, with the self-heal A31 asked for.
+
+    `step()` cannot move vertically when the cached grid has fewer rows than
+    the keyboard really has - which is what "十字键锁定在最下面的一行，只能
+    左右移动" looks like from here: a partial grid parsed while the OSK was
+    still mapping, cached forever because `grid` was only ever reset when the
+    flag disappeared, so restarting the keyboard was the only cure.
+
+    Two triggers, because a one-row grid makes an up press look exactly like
+    the top edge (there is no row above it) and would otherwise never fire:
+      * the grid is shorter than a keyboard ever is  -> wrong, re-read
+      * a neighbour row exists but we did not move    -> stale, re-read
+    Either way the read is immediate, so the fix does not wait out the
+    GRID_REFRESH timer.
+    """
+    new = step(grid, sel, d)
+    if new == sel and d in ("up", "down"):
+        r = sel[0]
+        nr = r - 1 if d == "up" else r + 1
+        too_short = len(grid) < GRID_MIN_ROWS
+        blocked = 0 <= nr < len(grid)
+        if too_short or blocked:
+            log("stuck %s at %s (rows=%s) - re-reading grid"
+                % (d, sel, [len(x) for x in grid]))
+            fresh = read_grid()
+            if fresh:
+                grid = fresh
+                sel = select_at(grid, pointer_pos())
+                new = step(grid, sel, d)
+                log("after refresh %s -> %s" % (d, new))
+    return grid, new
+
+
+def pointer_pos():
+    try:
+        out = subprocess.run(["xdotool", "getmouselocation", "--shell"],
+                             capture_output=True, text=True, timeout=5)
+        vals = dict(l.split("=", 1) for l in out.stdout.splitlines()
+                    if "=" in l)
+        return int(vals["X"]), int(vals["Y"])
+    except Exception:
+        return None
+
+
+def warp(x, y):
+    # --sync must NOT be used here.  xdotool --sync waits for a MotionNotify
+    # that proves the pointer arrived; when the target equals the position
+    # the pointer is already at, no motion is ever generated and xdotool
+    # blocks until the timeout (measured: 8.012s against an 8s timeout,
+    # 0.036s when the target differs).  Two common cases hit it: reopening
+    # the keyboard with the pointer still parked on the same key, and
+    # stepping left while already in the leftmost column - which is what
+    # made "the first d-pad press does nothing until you wait".  Plain
+    # warping is synchronous enough for us: the X server applies the move
+    # before the next round trip, so the highlight is where it should be.
+    try:
+        subprocess.run(["xdotool", "mousemove", str(x), str(y)],
+                       capture_output=True, timeout=2)
+    except Exception as exc:
+        log("warp failed: %r" % (exc,))
+
+
+def select_at(grid, pt):
+    """Index of the key containing pt, else the nearest one."""
+    if pt is None:
+        return 0, 0
+    best = (0, 0)
+    best_d = None
+    for r, row in enumerate(grid):
+        for c, (cx, cy) in enumerate(row):
+            d = (cx - pt[0]) ** 2 + (cy - pt[1]) ** 2
+            if best_d is None or d < best_d:
+                best_d, best = d, (r, c)
+    return best
+
+
+def step(grid, sel, direction):
+    """Move one key.  Left/right stay in the row; up/down follow the
+    visual column, i.e. the key in the neighbouring row whose centre is
+    closest to the current centre - the rows have different key counts
+    (14/14/14/13/12/10) so a raw index would drift."""
+    r, c = sel
+    if direction == "left":
+        c = max(0, c - 1)
+    elif direction == "right":
+        c = min(len(grid[r]) - 1, c + 1)
+    elif direction in ("up", "down"):
+        nr = r - 1 if direction == "up" else r + 1
+        if 0 <= nr < len(grid):
+            cx = grid[r][c][0]
+            c = min(range(len(grid[nr])),
+                    key=lambda i: abs(grid[nr][i][0] - cx))
+            r = nr
+    return r, c
+
+
+def main():
+    # Single-instance lock. The i3 config uses "exec_always" for this helper
+    # so that every config reload re-launches it (i3's plain "exec" runs only
+    # at startup - measured on 4.22: neither reload nor restart re-ran it,
+    # which is exactly how this process ended up missing after a reboot and
+    # the d-pad stopped moving the selection).  Without this lock a reload
+    # would spawn a second instance and two processes would fight over the
+    # pointer, each stepping a different key.
+    lock = acquire_lock()
+    if lock is None:
+        log("another instance running, exiting")
+        return 0
+    log("start pid=%d" % os.getpid())
+    pad = None
+    while pad is None:
+        pad = find_pad()
+        if pad is None:
+            time.sleep(1)
+    log("pad %s" % pad.path)
+
+    grid = sel = None
+    grid_at = 0.0        # last time the geometry was parsed
+    held = {}          # direction -> time of next repeat
+    pending = []       # directions queued from the last read batch
+
+    try:
+        while True:
+            up = os.path.exists(FLAG)
+            if not up:
+                if grid is not None:
+                    log("osk closed")
+                # (A130) Start the next keyboard's partial grace fresh.  The
+                # accepted SHAPE is kept on purpose (a legitimately short
+                # layout should not wait again); only the "we have been
+                # retrying since" timestamp must not leak across opens.
+                global _PARTIAL_SINCE
+                _PARTIAL_SINCE = None
+                grid = sel = None
+                held.clear()
+                # 50 ms, not 200: this sleep is the *first* thing that runs
+                # after rg40xxv-kbd-toggle drops the flag, so it sits on the
+                # critical path of "open the keyboard and press a direction
+                # straight away".  os.path.exists at 20 Hz costs nothing.
+                time.sleep(0.05)
+                continue
+
+            if grid is None:
+                grid = read_grid()
+                if grid is None:
+                    # xvkbd has not mapped its key widgets yet; poll fast so
+                    # a d-pad press made during startup is handled as soon
+                    # as the geometry exists (it queues in the evdev buffer,
+                    # it is never lost - it just must not be kept waiting).
+                    time.sleep(0.05)
+                    continue
+                sel = select_at(grid, pointer_pos())
+                cx, cy = grid[sel[0]][sel[1]]
+                warp(cx, cy)
+                grid_at = time.monotonic()
+                log("select initial %s" % (sel,))
+
+            r, _, _ = select.select([pad], [], [], TICK)
+            now = time.monotonic()
+
+            # Keep the cached geometry honest while the keyboard is up (A31).
+            # Only a *changed* parse costs anything beyond the xwininfo call:
+            # the selection is re-taken from the pointer, so a re-render or a
+            # layout that showed up late cannot strand us on a stale row.
+            if now - grid_at >= GRID_REFRESH:
+                grid_at = now
+                fresh = read_grid()
+                if fresh is not None and fresh != grid:
+                    grid = fresh
+                    sel = select_at(grid, pointer_pos())
+                    cx, cy = grid[sel[0]][sel[1]]
+                    warp(cx, cy)
+                    log("grid refreshed rows=%s sel=%s"
+                        % ([len(x) for x in grid], sel))
+
+            if r:
+                for ev in pad.read():
+                    if ev.type != ecodes.EV_KEY:
+                        continue
+                    if ev.code not in DPAD:
+                        # Anything else the pad sends is not ours to act on,
+                        # but a d-pad arriving under a different code would
+                        # look exactly like "the key does nothing" - so the
+                        # first time each code shows up, say so once.
+                        if ev.code not in _SEEN_OTHER:
+                            _SEEN_OTHER.add(ev.code)
+                            log("ignore code %d val=%d (not in DPAD)"
+                                % (ev.code, ev.value))
+                        continue
+                    d = DPAD[ev.code]
+                    if ev.value == 1:            # press: step at once
+                        pending.append(d)
+                        held[d] = now + REPEAT_DELAY
+                        log("press %s" % d)      # pairs with the step line
+                    elif ev.value == 0:          # release: stop repeating
+                        held.pop(d, None)
+
+            for d in pending:
+                grid, sel = do_step(grid, sel, d)
+                cx, cy = grid[sel[0]][sel[1]]
+                warp(cx, cy)
+                log("step %s -> (%d, %d)" % (d, sel[0], sel[1]))
+            pending = []
+
+            for d in list(held):
+                if now >= held[d]:
+                    grid, sel = do_step(grid, sel, d)
+                    cx, cy = grid[sel[0]][sel[1]]
+                    warp(cx, cy)
+                    held[d] = now + REPEAT_RATE
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            pad.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

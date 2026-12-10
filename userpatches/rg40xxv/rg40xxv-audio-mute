@@ -1,0 +1,11 @@
+#!/bin/sh
+# A144: mute the codec output before poweroff/reboot.
+#
+# The PA still powers down when the kernel stops the codec, but doing it with
+# the DAC already at 0 dBFS-minimum makes the discharge transient much
+# smaller than cutting a live (full-volume) output.
+for ctl in DAC "Line Out"; do
+    amixer -q sset "$ctl" 0 2>/dev/null || true
+done
+sleep 0.4
+exit 0

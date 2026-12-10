@@ -1,0 +1,7 @@
+#!/bin/sh
+# rg40xxv-dmenu - dmenu_run with a font that follows the screen scale.
+# The default font is 13px on the 640x480 panel; on a 1080p TV that is a
+# one-millimetre line, so the menu is doubled along with the rest of the UI.
+scale=$(cat /tmp/rg40xxv-ui-scale 2>/dev/null || echo 1)
+case "$scale" in 1|2) ;; *) scale=1 ;; esac
+exec dmenu_run -fn "DejaVu Sans Mono:pixelsize=$((13 * scale))" "$@"

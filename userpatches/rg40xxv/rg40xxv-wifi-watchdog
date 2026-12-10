@@ -1,0 +1,72 @@
+#!/bin/sh
+# A33 defense - WiFi link self-heal for the rtw88 SDIO radio.
+#
+# The 8821CS occasionally wedges silently: NetworkManager sits in
+# "disconnected", radio on, and nothing re-associates until the next
+# reboot (A33). Runs from rg40xxv-wifi-watchdog.timer every 2 min:
+#
+#   radio/networking off     -> never fight the user, reset, exit
+#   link up                  -> reset the counter, exit
+#   no autoconnect profile   -> staying down is correct, exit
+#   down, checks 1-2         -> count only (grace: roaming and
+#                               renegotiating need no help)
+#   down, check 3            -> nmcli device connect (re-associate)
+#   down, check 5            -> radio off/on (soft driver reset),
+#                               counter restarts for the next cycle
+#
+# Every step is logged to the journal (kept persistent by the journald
+# drop-in), so the next incident leaves evidence instead of vanishing.
+#
+# Test hooks (never set by the unit): WIFI_WATCHDOG_DRYRUN=1 logs the
+# action instead of running it; WIFI_WATCHDOG_TEST=1 skips the link-up
+# early-exit so the ladder can be exercised while the link is healthy.
+
+STATE=/run/rg40xxv-wifi-watchdog.state
+TAG=rg40xxv-wifi-watchdog
+GRACE=3     # check #3 (6 min down) -> re-associate
+RESET=5     # check #5 (10 min down) -> radio soft reset
+
+# The user's choice always wins: never override a disabled radio.
+[ "$(nmcli networking 2>/dev/null)" = "disabled" ] && { rm -f "$STATE"; exit 0; }
+if [ "$(nmcli -t -f WIFI radio 2>/dev/null)" != "enabled" ]; then
+	rm -f "$STATE"; exit 0
+fi
+
+IFACE=$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}')
+[ -n "$IFACE" ] || { rm -f "$STATE"; exit 0; }
+
+if [ "${WIFI_WATCHDOG_TEST:-0}" != 1 ]; then
+	if iw dev "$IFACE" link 2>/dev/null | grep -q '^Connected to'; then
+		rm -f "$STATE"; exit 0
+	fi
+fi
+
+# Only heal when a profile is actually supposed to be connected. The
+# NAME,AUTOCONNECT pairing matters: a single -f field prints bare
+# "yes/no" lines with no colon to grep.
+nmcli -t -f NAME,AUTOCONNECT connection show 2>/dev/null | grep -q ':yes$' || {
+	rm -f "$STATE"; exit 0
+}
+
+n=$(cat "$STATE" 2>/dev/null)
+case "$n" in ''|*[!0-9]*) n=0 ;; esac
+n=$((n + 1))
+echo "$n" > "$STATE"
+logger -t "$TAG" "link down on $IFACE (check #$n)"
+
+act() {
+	if [ "${WIFI_WATCHDOG_DRYRUN:-0}" = 1 ]; then
+		logger -t "$TAG" "DRYRUN: $*"
+		return 0
+	fi
+	logger -t "$TAG" "action: $*"
+	"$@"
+}
+
+if [ "$n" -ge "$RESET" ]; then
+	act sh -c 'nmcli radio wifi off; sleep 3; nmcli radio wifi on'
+	echo 0 > "$STATE"
+elif [ "$n" -ge "$GRACE" ]; then
+	act nmcli device connect "$IFACE"
+fi
+exit 0

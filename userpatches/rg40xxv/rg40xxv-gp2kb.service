@@ -1,0 +1,12 @@
+[Unit]
+Description=RG40XXV gamepad -> keyboard/mouse mapper (uinput)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/rg40xxv-gp2kb
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

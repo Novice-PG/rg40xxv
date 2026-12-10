@@ -1,0 +1,15 @@
+[Unit]
+Description=RG40XXV: set H616 codec DAPM pop time (A144)
+DefaultDependencies=no
+After=sysinit.target sys-kernel-debug.mount
+Before=alsa-restore.service sound.target
+ConditionPathIsDirectory=/sys/kernel/debug
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/rg40xxv-audio-pop-time
+TimeoutStartSec=30
+
+[Install]
+WantedBy=sysinit.target

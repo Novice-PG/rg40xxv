@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=启动菜单
+Name[en]=Boot Menu
+Comment=退出桌面，回到启动选择器
+Icon=rg40xxv-apps
+Exec=/usr/local/bin/rg40xxv-to-menu
+Terminal=false
+Categories=System;

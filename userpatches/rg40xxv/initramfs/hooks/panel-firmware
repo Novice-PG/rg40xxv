@@ -1,0 +1,38 @@
+#!/bin/sh
+# rg40xxv: include panel-mipi init-sequence firmware in initramfs.
+# Without it panel@0 probe blocks on the firmware usermode fallback until
+# systemd-udevd starts (~6s), which gates the whole sun4i-drm component bind
+# (7.59s) and delays the Plymouth logo to boot+8.9s. With the file in
+# initramfs the kernel's direct firmware load succeeds in the initrd
+# (~1.8s) -> DRM up ~2.5s -> logo ~3-4s. (diag A1, 2026-10-06)
+
+PREREQ=""
+
+prereqs()
+{
+	echo "$PREREQ"
+}
+
+case "$1" in
+	prereqs)
+		prereqs
+		exit 0
+		;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+if [ -d /lib/firmware/panels ]; then
+	mkdir -p "${DESTDIR}/lib/firmware/panels"
+	cp -p /lib/firmware/panels/*.panel "${DESTDIR}/lib/firmware/panels/" 2>/dev/null || true
+fi
+
+# fake-rng.so: LD_PRELOAD shim for initrd plymouthd — fontconfig->expat's
+# getrandom blocks until crng (7.1-7.3s) and stalls the splash 4.67s.
+# plymouthd needs no real entropy; interpose so it starts instantly.
+if [ -f /usr/local/lib/fake-rng.so ]; then
+	mkdir -p "${DESTDIR}/usr/local/lib"
+	cp -p /usr/local/lib/fake-rng.so "${DESTDIR}/usr/local/lib/" 2>/dev/null || true
+fi
+
+exit 0

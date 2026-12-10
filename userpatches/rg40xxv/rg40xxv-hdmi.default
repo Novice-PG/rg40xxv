@@ -1,0 +1,15 @@
+# RG40XXV HDMI policy
+# HDMI_MODE:
+#   native   = monitor preferred mode, 1:1 (real 1920x1080 desktop on a 1080p
+#              TV).  The UI itself scales up: the OSK is full-width/2x on a
+#              1080p screen, so the desktop is sharp native resolution rather
+#              than a 960x540 framebuffer stretched by the display controller.
+#   double   = keep the monitor's native timing and upscale a smaller logical
+#              desktop by an integer factor (960x540 at 2x on 1080p).  Useful
+#              fallback if a TV's scaler handles the upscale badly.
+#   integer  = pick a 4:3 mode that is an exact multiple (1280x960 = 2x); the
+#              signal is then not 1080p.
+#   1280x960 = force fixed mode, 1:1.
+HDMI_MODE=native
+# Follow HDMI with the default PipeWire sink (card 1 -> back to card 0)
+AUDIO_SWITCH=yes

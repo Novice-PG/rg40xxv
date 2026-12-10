@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-power — 关机/重启/休眠 小应用 (A35)
+
+需求(2026-10-04 用户口述): "关机/休眠/重启 小应用, 不然关机很难"。
+现状: 电源键短按=休眠已配((k) 项), 但关机/重启没有桌面入口 ——
+      640px 桌面上必须有能用手指点的三键窗口。
+动作: systemctl --no-block poweroff|reboot|suspend。在图形会话(seat0)
+      内经 logind 对本机单活会话用户默认放行(与 A26 SetBrightness 同一
+      免 root 家族); --no-block 让请求入队即返回, reboot/suspend 不会
+      让本进程吊死等关机/挂起。
+防误触: 两段确认 —— 第一次按=武装(该按钮变 accent 底 "确认?",
+      其余按钮失效), 3 秒内再按同一按钮才执行; 方向键/Esc 先解除。
+      误触一次只会进武装态, 不会真关机。
+手柄(无物理键盘): D-pad=方向键在三键间循环焦点, A=Enter 触发,
+      B=Esc 解除/关闭(gp2kb 映射)。
+风格: 与 A26/A27 同族 —— theme 昼夜配色取 ~/.config/rg40xxv/theme,
+      等宽 CJK 居中, 焦点=加粗深边框+底色微深, 无渐变阴影;
+      窗口自己调 i3-msg [title=...] 浮动居中(不改 i3 config、不 reload)。
+"""
+
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rg40xxv_gtklib import float_via_i3, load_css, prep_float  # noqa: E402
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+WIN_TITLE = "电源管理"
+ARM_SECONDS = 3  # 武装有效期内必须二次确认, 过期自动解除
+
+# (button label, systemctl verb, armed label)
+ACTIONS = [
+    ("关机", "poweroff"),
+    ("重启", "reboot"),
+    ("休眠", "suspend"),
+]
+
+CSS = """
+window { background-color: %(bg)s; }
+window label.title {
+  color: %(fg)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 16px; font-weight: bold; letter-spacing: 6px;
+}
+window label.hint {
+  color: %(sub)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 11px;
+}
+window label.status {
+  color: %(accent)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 12px; font-weight: bold;
+}
+button {
+  color: %(fg)s; background: %(bg)s;
+  border: 3px solid %(border)s; border-radius: 8px;
+  font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 18px; font-weight: bold;
+  min-width: 128px; min-height: 62px; padding: 2px;
+}
+/* A44 修复: 边框全状态统一 3px, 尺寸恒定不再跳变;
+   聚焦 = 浅蓝填充 + accent 边框(色变宽不变), 一眼看出在哪一格 */
+button:focus {
+  border-color: %(accent)s;
+  background: %(selfocus)s;
+}
+/* 武装态(已按一次待确认): accent 底反白, 一眼看出"再按才执行" */
+button.armed {
+  background: %(accent)s; color: #ffffff;
+  border: 3px solid %(border)s;
+}
+button:disabled { color: %(sub)s; background: %(bg)s; border-color: %(sub)s; }
+"""
+
+
+class PowerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=WIN_TITLE)
+        self.set_default_size(470, 165)
+        self.set_resizable(False)
+        prep_float(self)   # float on first map (no tiled full-screen flash)
+        self.armed = None          # 当前武装(待二次确认)的按钮
+        self.arm_id = 0            # 武装倒计时源 id, 重复武装时先摘掉
+
+        load_css(CSS)   # A45④: 取色+装 CSS 走公共库
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_border_width(14)
+        self.add(root)
+
+        title = Gtk.Label(label=WIN_TITLE)
+        title.get_style_context().add_class("title")
+        root.pack_start(title, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        root.pack_start(row, False, False, 0)
+
+        self.buttons = []
+        for label, verb in ACTIONS:
+            b = Gtk.Button(label=label)
+            b.connect("clicked", self.on_click)
+            b.verb = verb
+            b.base_label = label
+            row.pack_start(b, True, True, 0)
+            self.buttons.append(b)
+
+        self.hint = Gtk.Label(
+            label="按一次进入确认  再按执行   方向键选择   Esc 关闭"
+        )
+        self.hint.get_style_context().add_class("hint")
+        root.pack_start(self.hint, False, False, 0)
+
+        self.status = Gtk.Label(label="")
+        self.status.get_style_context().add_class("status")
+        root.pack_start(self.status, False, False, 0)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", lambda *_: app.quit())
+
+        self.buttons[0].grab_focus()
+        float_via_i3(WIN_TITLE)
+
+    # ---------------- 两段确认 ----------------
+    def disarm(self):
+        if self.armed is None:
+            return
+        if self.arm_id:
+            GLib.source_remove(self.arm_id)
+            self.arm_id = 0
+        btn = self.armed
+        btn.set_label(btn.base_label)
+        btn.get_style_context().remove_class("armed")
+        self.armed = None
+        for b in self.buttons:
+            b.set_sensitive(True)
+        # 焦点显式留在刚交互的按钮上: 真机实测 set_label/敏感度翻转后
+        # GTK 会把焦点挪回第一个可聚焦控件 (Esc 解除后从"重启"跳回
+        # "关机"), 停在最危险的键上不可接受 —— 抓回来行为才可预期。
+        btn.grab_focus()
+
+    def arm(self, btn):
+        self.disarm()
+        # 上一次动作的"正在…/失败…"不能带进新一轮武装, 否则误读为本次结果.
+        self.status.set_text("")
+        self.armed = btn
+        btn.set_label("确认?")
+        btn.get_style_context().add_class("armed")
+        for b in self.buttons:
+            if b is not btn:
+                b.set_sensitive(False)
+        self.arm_id = GLib.timeout_add_seconds(ARM_SECONDS, self._arm_timeout)
+
+    def _arm_timeout(self):
+        # 3s 到期: 解除武装回到初始态 (执行路径不走这里, 无竞争)
+        self.arm_id = 0
+        self.disarm()
+        return False
+
+    def on_click(self, btn):
+        if self.armed is not btn:
+            # 第一段: 武装
+            self.arm(btn)
+            return
+        # 第二段: 执行
+        verb = btn.verb
+        label = btn.base_label
+        self.disarm()
+        try:
+            # --no-block: 入队即返回, reboot/suspend 不吊死本进程;
+            # 必须看 rc/stderr —— 第一版 Popen 盲发, polkit 拒绝时
+            # (真机实测: 非 seat0 会话 "Call to Reboot failed:
+            # Access denied") 窗口还显示"正在重启…", 骗人的假反馈。
+            p = subprocess.run(
+                ["systemctl", "--no-block", verb],
+                capture_output=True, timeout=5,
+            )
+            if p.returncode == 0:
+                self.status.set_text("正在%s…" % label)
+            else:
+                err = p.stderr.decode("utf-8", "replace").strip()
+                err = err.splitlines()[-1] if err else "rc=%d" % p.returncode
+                self.status.set_text("失败: %s" % err)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.status.set_text("执行失败: %s" % exc)
+
+    # ---------------- 手柄/键盘 ----------------
+    def on_key(self, _w, event):
+        key = event.keyval
+        if key == Gdk.KEY_Escape:
+            if self.armed is not None:
+                self.disarm()
+            else:
+                self.destroy()
+            return True
+        # 方向键在三键间循环焦点 (gp2kb D-pad); 武装中先解除再移动,
+        # 避免"焦点换了、确认还在"的错位执行。
+        moving = (key in (Gdk.KEY_Left, Gdk.KEY_Right,
+                          Gdk.KEY_Up, Gdk.KEY_Down))
+        if not moving:
+            return False
+        focused = self.get_focus()
+        idx = 0
+        for i, b in enumerate(self.buttons):
+            if b is focused:
+                idx = i
+                break
+        step = -1 if key in (Gdk.KEY_Left, Gdk.KEY_Up) else 1
+        if self.armed is not None:
+            self.disarm()
+        nxt = self.buttons[(idx + step) % len(self.buttons)]
+        nxt.grab_focus()
+        return True
+
+
+def main():
+    # WM_CLASS = Rg40xxvPower (供 desktop entry StartupWMClass / i3 规则用),
+    # 必须早于任何窗口。
+    Gdk.set_program_class("Rg40xxvPower")
+
+    app = Gtk.Application(application_id="org.rg40xxv.Power")
+
+    def on_activate(a):
+        # 单实例: 二次启动把已有窗口提到前面
+        for w in a.get_windows():
+            if w.get_title() == WIN_TITLE:
+                w.present()
+                return
+        PowerWindow(a).show_all()
+
+    app.connect("activate", on_activate)
+    app.run(sys.argv)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

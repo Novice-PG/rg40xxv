@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=启动应用程序
+Name[zh_CN]=启动应用程序
+Comment=执行 .desktop 快捷方式并启动其中的程序
+Comment[zh_CN]=执行 .desktop 快捷方式并启动其中的程序
+Exec=/usr/local/bin/rg40xxv-run-desktop %f
+Icon=system-run
+Terminal=false
+NoDisplay=true
+Categories=Utility;
+MimeType=application/x-desktop;

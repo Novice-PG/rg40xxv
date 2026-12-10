@@ -1,0 +1,18 @@
+[Unit]
+Description=RG40XXV: prime H616 codec so the speaker PA stays powered (A144)
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Requires=pipewire.service
+
+[Service]
+# The codec's Speaker DAPM widget drives the PA enable GPIO; every PCM
+# open/close powers the amplifier up/down and pops.  Play 0.2 s of silence
+# once at login; WirePlumber's "session.suspend-timeout-seconds = 0" rule
+# then keeps the ALSA PCM RUNNING, so later playback and RetroArch
+# start/stop never power-cycle the amplifier.  (A continuous silence
+# stream also works but costs ~1.6% CPU; this does not.)
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'head -c 38400 /dev/zero | exec /usr/bin/pw-cat --playback --raw --format s16 --rate 48000 --channels 2 -'
+
+[Install]
+WantedBy=default.target

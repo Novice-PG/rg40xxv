@@ -1,0 +1,19 @@
+#!/bin/sh
+# rg40xxv-ui-scale - print the UI scale for the current X screen.
+#
+#   1 = 640x480 handheld panel (every existing size was tuned for it)
+#   2 = >=720p HDMI desktop (all UI is doubled instead of being left tiny)
+#
+# This is the ONE place that decides the factor.  .xinitrc exports the
+# toolkit environment from it, rg40xxv-ui-profile writes the files that
+# cannot read it at runtime (i3 font, pcmanfm icons, rofi), and the
+# launchers (xterm/dmenu) read it for their own font arguments.
+h=$(xdotool getdisplaygeometry 2>/dev/null | awk '{print $2}')
+case "${h:-}" in
+	''|*[!0-9]*) echo 1; exit 0 ;;
+esac
+if [ "$h" -ge 720 ]; then
+	echo 2
+else
+	echo 1
+fi

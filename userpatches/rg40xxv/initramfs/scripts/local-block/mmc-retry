@@ -1,0 +1,73 @@
+#!/bin/sh
+# rg40xxv: cold-boot SD recovery (cold-boot SD recovery).
+#
+# initramfs-tools' scripts/local waits only max(30, rootdelay) seconds for the
+# root device and then drops to an (initramfs) shell.  On this board the SD
+# card occasionally fails to enumerate on the FIRST power-on after a long
+# power-off; a plain power cycle then always boots.  The card's vmmc is a
+# PMIC rail marked always-on (cldo3 / vcc-io), so the only in-boot equivalent
+# of that power cycle is resetting the sunxi-mmc host: unbind + bind makes the
+# driver drop the card and re-probe it from scratch.
+#
+# scripts/local calls every /scripts/local-block/* once per second while the
+# root device is still missing, so this hook gets a few chances to recover
+# before the 30s budget expires.  It only ever runs on the failure path - a
+# healthy boot resolves the root device before the first retry - and it is
+# capped so a genuinely dead card still falls through to the shell instead of
+# hanging in a reset loop.
+#
+# NOOP if root is already resolvable, if the host is not bound, or after
+# MAX_TRIES attempts.
+
+ROOT_ID="$1"
+HOST="4020000.mmc"
+DRV="/sys/bus/platform/drivers/sunxi-mmc"
+STAMP="/run/mmc-retry.state"
+INTERVAL=5
+MAX_TRIES=5
+
+log() {
+	echo "rg40xxv-mmc-retry: $*" > /dev/kmsg 2>/dev/null
+}
+
+[ -n "$ROOT_ID" ] || exit 0
+
+# Root already there (normal boot, or a previous reset worked): nothing to do.
+if resolve_device "$ROOT_ID" >/dev/null 2>&1; then
+	exit 0
+fi
+
+[ -e "$DRV/unbind" ] && [ -e "$DRV/bind" ] || exit 0
+
+read -r up _ < /proc/uptime 2>/dev/null || up=0
+now=${up%%.*}
+case "$now" in ''|*[!0-9]*) now=0 ;; esac
+
+# state file: "<attempts> <uptime-of-last-attempt>"
+tries=0
+last=0
+if [ -f "$STAMP" ]; then
+	read -r tries last < "$STAMP" 2>/dev/null
+fi
+case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+
+[ "$tries" -ge "$MAX_TRIES" ] && exit 0
+
+# Rate limit so a slow re-probe is not torn down before it can finish.
+[ $((now - last)) -lt "$INTERVAL" ] && exit 0
+
+tries=$((tries + 1))
+echo "$tries $now" > "$STAMP" 2>/dev/null
+
+log "root $ROOT_ID not found; resetting $HOST (attempt $tries/$MAX_TRIES)"
+# Only re-bind if the unbind actually released the host; otherwise leave the
+# driver alone and let the main loop's timeout fall through to the shell.
+if echo "$HOST" > "$DRV/unbind" 2>/dev/null; then
+	# Give the driver a moment to release the card before re-probing it.
+	sleep 1
+	echo "$HOST" > "$DRV/bind" 2>/dev/null
+	log "reset done (attempt $tries/$MAX_TRIES)"
+else
+	log "unbind failed (attempt $tries/$MAX_TRIES)"
+fi

@@ -1,0 +1,50 @@
+#!/bin/bash
+# rg40xxv-winlist - the "window bar": open a list of every window so a
+# hidden one can be brought back (A23).  Invoked by rg40xxv-gp2kb when
+# START is *held down* for START_HOLD_MIN with nothing else pressed.
+#
+# Why rofi: it is already installed, already themed by rg40xxv-theme
+# (the same look as the d-menu/rofi launchers), and it needs no new UI
+# on a 640x480 pad.  Measured on the device:
+#   * `rofi -show window` lists the i3 scratchpad windows as well - they
+#     show up with an EMPTY workspace column, which is exactly how you
+#     tell a hidden window from a visible one.
+#   * Enter on such a row brings it back out of the scratchpad: the
+#     client's map state goes IsUnMapped -> IsViewable and i3 moves the
+#     container from /__i3/content/__i3_scratch back onto the workspace.
+#   * dpad arrows drive the list (rofi grabs the keyboard), printed A is
+#     Enter, printed B is Esc - no key mapping to add.
+# Earlier in A23 this looked like it did NOT work because the visibility
+# probe was wrong: i3 reparents clients into i3-frame windows, so
+# `xwininfo -root -children` never lists them and reports "hidden" even
+# when the window is in plain view.  Check `xwininfo -id <id>` map state
+# or the i3 tree path instead.
+#
+# gp2kb runs as root with no X connection, so this script carries (and
+# drops) the session environment itself, exactly like rg40xxv-select-nav.
+# It runs as anbernic so rofi reads/writes anbernic's theme and cache
+# instead of littering root-owned files in the session home.
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-/home/anbernic/.Xauthority}"
+
+# One bar at a time: a second long press while the list is already open
+# must not spawn a second rofi (two instances fight over the keyboard
+# grab).  The lock is held by this process, which execs rofi, so it is
+# released when the list closes.
+exec 9>/tmp/rg40xxv-winlist.lock
+flock -n 9 || exit 0
+
+ROFI_ENV="HOME=/home/anbernic DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY"
+ROFI_ENV="$ROFI_ENV XDG_RUNTIME_DIR=/run/user/1000"
+ROFI_ENV="$ROFI_ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# gp2kb starts this as root; setpriv then drops to anbernic.  Started by
+# hand from an anbernic shell, setpriv cannot init groups ("Operation not
+# permitted") and rofi never appeared, which made a broken session look
+# like a broken window list.  Only drop privileges when we actually have
+# them to drop.
+if [ "$(id -u)" = 0 ]; then
+    exec setpriv --reuid anbernic --regid anbernic --init-groups \
+        env $ROFI_ENV rofi -show window
+fi
+exec env $ROFI_ENV rofi -show window

@@ -1,0 +1,12 @@
+[Unit]
+Description=RG40XXV global volume keys (A148)
+After=pipewire.service wireplumber.service
+
+[Service]
+ExecStart=/usr/local/bin/rg40xxv-volume-keys
+Restart=always
+RestartSec=2
+Nice=10
+
+[Install]
+WantedBy=default.target

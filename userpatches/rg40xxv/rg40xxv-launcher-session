@@ -1,0 +1,100 @@
+#!/bin/sh
+# A138/A145: alternate the graphical launcher (X) and RetroArch (KMS).
+#
+# The launcher writes /tmp/rg40xxv-launch.req when a game is chosen:
+#   line 1: "game"
+#   line 2: core .so path
+#   line 3: ROM path
+# It then exits so X releases DRM; we run RetroArch on KMS (as the boot menu
+# does), and when the game exits we restart the launcher.  Leaving the
+# launcher without a request (B/Esc on home) returns to the text menu.
+REQ="/tmp/rg40xxv-launch.req"
+
+while :; do
+    rm -f "$REQ"
+    # A157: this loop is the only owner of :0.  A crashed session (or an
+    # emulator killed hard) could leave Xorg, unclutter and the exit daemon
+    # behind; startx then quietly used :1, :2, ... and the "xinit things"
+    # piled up.  Clear them unconditionally before every new session.
+    pkill -x Xorg 2>/dev/null || true
+    i=0
+    while pgrep -x Xorg >/dev/null 2>&1 && [ "$i" -lt 15 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pkill -x unclutter 2>/dev/null || true
+    pkill -f 'rg40xxv-ppsspp-exit' 2>/dev/null || true
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+    # A157: keep startx/xinit chatter off tty1; it belongs in a log.
+    startx /usr/local/bin/rg40xxv-launcher-xinit >>/tmp/rg40xxv-startx-launcher.log 2>&1
+    [ -f "$REQ" ] || exit 0
+
+    kind=$(sed -n '1p' "$REQ" 2>/dev/null)
+    core=$(sed -n '2p' "$REQ" 2>/dev/null)
+    rom=$(sed -n '3p' "$REQ" 2>/dev/null)
+    rm -f "$REQ"
+
+    if [ "$kind" = "desktop" ]; then
+        # Leave the launcher for the normal i3 desktop; when the desktop
+        # ends we go back to the text menu (not the launcher).
+        startx >>/tmp/rg40xxv-startx-desktop.log 2>&1
+        exit 0
+    fi
+    if [ "$kind" = "reboot" ]; then
+        sudo -n systemctl reboot
+        exit 0
+    fi
+    if [ "$kind" = "poweroff" ]; then
+        sudo -n systemctl poweroff
+        exit 0
+    fi
+
+    if [ "$kind" = "ppsspp" ]; then
+        # Standalone PPSSPP needs its own X session (SDL/OpenGL); let it
+        # read the gamepad directly, then come back to the launcher.
+        # A game chosen from the PSP platform list arrives on line 3 and is
+        # booted directly; the app card leaves it empty and opens the UI.
+        rm -f /tmp/rg40xxv-ppsspp-game
+        [ -n "$rom" ] && [ -f "$rom" ] && printf '%s\n' "$rom" > /tmp/rg40xxv-ppsspp-game
+        sudo -n systemctl stop rg40xxv-gp2kb.service 2>/dev/null
+        startx /usr/local/bin/rg40xxv-ppsspp-xinit >>/tmp/rg40xxv-startx-ppsspp.log 2>&1
+        rm -f /tmp/rg40xxv-ppsspp-game
+        sudo -n systemctl start rg40xxv-gp2kb.service 2>/dev/null
+        continue
+    fi
+
+    RA_APPEND=""
+    _ra_cfg=$(/usr/local/bin/rg40xxv-ra-append 2>/dev/null)
+    [ -n "$_ra_cfg" ] && RA_APPEND="--appendconfig $_ra_cfg"
+
+    if [ "$kind" = "retroarch" ]; then
+        _cfg=$(/usr/local/bin/rg40xxv-ra-append 2>/dev/null)
+        RA_APPEND=""
+        [ -n "$_cfg" ] && RA_APPEND="--appendconfig $_cfg"
+        sudo -n systemctl stop rg40xxv-gp2kb.service 2>/dev/null
+        retroarch --config /etc/retroarch-kms.cfg $RA_APPEND \
+            >/tmp/rg40xxv-retroarch.log 2>&1
+        sudo -n systemctl start rg40xxv-gp2kb.service 2>/dev/null
+        continue
+    fi
+
+    [ "$kind" = "game" ] || exit 0
+    [ -f "$core" ] || continue
+    [ -f "$rom" ] || continue
+
+    # Per-platform saves/BiOS follow the second card's layout.
+    _plat=$(basename "$(dirname "$rom")")
+    _cbase=$(basename "$core" _libretro.so)
+    _cfg=$(/usr/local/bin/rg40xxv-ra-append "$_plat" "$_cbase" 2>/dev/null)
+    RA_APPEND=""
+    [ -n "$_cfg" ] && RA_APPEND="--appendconfig $_cfg"
+
+    # RetroArch KMS takes the panel and reads the gamepad directly.
+    sudo -n systemctl stop rg40xxv-gp2kb.service 2>/dev/null
+    # A157: the PPSSPP core has the same Panfrost/AFBC tiler fault as the
+    # standalone build; disabling AFBC keeps PSP games from freezing while
+    # leaving other cores unaffected in practice (it only skips compression).
+    PAN_MESA_DEBUG=noafbc retroarch -L "$core" --config /etc/retroarch-kms.cfg $RA_APPEND "$rom" \
+        >/tmp/rg40xxv-retroarch.log 2>&1
+    sudo -n systemctl start rg40xxv-gp2kb.service 2>/dev/null
+done

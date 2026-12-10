@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-rgb — Anbernic RG40XX V 摇杆 RGB 灯效控制
+
+硬件链路（2026-09-30 真机实测定案，diag 70.11）：
+  * RGB MCU 挂 uart5 = /dev/ttyS2（mainline 按注册序编号；stock BSP 才叫
+    ttyS5；/proc/tty/driver/serial line2 mmio 0x05001400 = uart5）
+  * 115200 8N1 raw 无流控——termios 在本设备冷读会 EIO（.so 坏道），因此
+    全程 fcntl.ioctl(TCGETS/TCSETS) + struct 手搓（探针同款路径）
+  * 使能脚 PI7 = /sys/class/leds/rgb:kbd_backlight/brightness（1=上电）
+  * 帧 = [0x01, 全局亮度] + 16×RGB + 校验和(sum & 0xFF) = 51 字节
+    ——ROCKNIX RG40XX V 实证 16 槽（V 版把 16 槽全填同色），MinUI 8 槽
+    帧同样有效；有效帧 MCU 回 "XXH_002\\r\\n" ACK，错校验帧无应答，
+    静态帧锁存保持（发出后 MCU 自己维持显示）
+  * 首亮需要 wake 序列（白→关→一帧坏校验→有效帧，判别矩阵探针实证）：
+    守护进程启动/重连时复刻该序列，之后按模式流式刷新，覆盖一切
+    时序假设（含待机唤醒后重发）
+
+用法：
+  rg40xxv-rgb                 dmenu 选择器（桌面入口同此）
+  rg40xxv-rgb off|white|red|green|blue|rainbow|breathe
+  rg40xxv-rgb <rrggbb>        自定义纯色（如 ff8800）
+  rg40xxv-rgb status          显示配置与守护进程状态
+  rg40xxv-rgb daemon          前台守护进程（systemd 调用，root）
+
+配置：~/.config/rg40xxv/rgb.conf（mode= color= brightness=）。
+普通用户只写配置文件（0.5s 轮询 mtime 生效）；硬件操作全部由 root
+守护进程执行——/dev/ttyS2 与 PI7 sysfs 普通用户都无权写。
+
+环境变量（供主机侧逻辑测试）：
+  RG40XXV_RGB_CONF  覆盖配置路径
+  RG40XXV_RGB_DRY=1 干跑：跳过一切硬件操作，只跑状态机
+"""
+import fcntl
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+# ---- 硬件常量（真机验证值，勿动）-------------------------------------
+SERIAL = "/dev/ttyS2"
+PI7_PATH = "/sys/class/leds/rgb:kbd_backlight/brightness"
+CFG_PATH = os.environ.get(
+    "RG40XXV_RGB_CONF", "/home/anbernic/.config/rg40xxv/rgb.conf")
+STATE_PATH = os.environ.get(
+    "RG40XXV_RGB_STATE", "/run/rg40xxv-rgb.state")
+DRY = os.environ.get("RG40XXV_RGB_DRY") == "1"
+LED_SLOTS = 16            # V 版实证：16 槽全填同色
+
+# fcntl 手搓 termios（探针同款，主机/设备双实测）
+TCGETS, TCSETS = 0x5401, 0x5402
+B115200 = 0x00001002
+CS8 = 0x00000030
+RAW_CLEAR = 0x8000013F    # CRTSCTS|CBAUD|PARENB|CSIZE
+
+DEFAULTS = {"mode": "rainbow", "color": "ffffff", "brightness": "255"}
+# solid=15.0：0.5（2FPS）时纯色刷新太慢，实测灯几乎不亮/不跟随
+# 切换（diag 70.x，用户反馈"只有彩虹和呼吸亮"）。与 rainbow 同频。
+FPS = {"off": 0.5, "solid": 15.0, "breathe": 20.0, "rainbow": 15.0}
+
+# dmenu 条目 → (mode, color 或 None=沿用现色)
+MENU = [
+    ("关闭", "off", None),
+    ("白色", "solid", "ffffff"),
+    ("红色", "solid", "ff2020"),
+    ("绿色", "solid", "28ff28"),
+    ("蓝色", "solid", "3050ff"),
+    ("彩虹", "rainbow", None),
+    ("呼吸", "breathe", None),
+]
+
+
+def load_cfg():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CFG_PATH) as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k in DEFAULTS:
+                        cfg[k] = v.strip()
+    except OSError:
+        pass
+    # 校验归一
+    if cfg["mode"] not in FPS:
+        cfg["mode"] = "off"
+    c = cfg["color"].lstrip("#").lower()
+    if len(c) == 6 and all(ch in "0123456789abcdef" for ch in c):
+        cfg["color"] = c
+    else:
+        cfg["color"] = "ffffff"
+    try:
+        b = int(cfg["brightness"])
+        cfg["brightness"] = str(max(0, min(255, b)))
+    except ValueError:
+        cfg["brightness"] = "255"
+    return cfg
+
+
+def save_cfg(cfg):
+    d = os.path.dirname(CFG_PATH)
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("mode=%s\ncolor=%s\nbrightness=%s\n" % (
+                cfg["mode"], cfg["color"], cfg["brightness"]))
+        os.replace(tmp, CFG_PATH)
+        try:
+            os.chown(CFG_PATH, uid_of("anbernic"), gid_of("anbernic"))
+        except Exception:
+            pass
+        return True
+    except OSError as e:
+        print("写配置失败(%s)：%s" % (CFG_PATH, e))
+        return False
+
+
+_uid_cache = {}
+
+
+def uid_of(name):
+    if name not in _uid_cache:
+        import pwd
+        _uid_cache[name] = pwd.getpwnam(name).pw_uid
+    return _uid_cache[name]
+
+
+def gid_of(name):
+    if name not in _uid_cache:
+        import grp
+        _uid_cache[name] = grp.getgrnam(name).gr_gid
+    return _uid_cache[name]
+
+
+def hsv2rgb(h, s, v):
+    i = int(h * 6.0) % 6
+    f = h * 6.0 - int(h * 6.0)
+    p, q, t = v * (1 - s), v * (1 - f * s), v * (1 - (1 - f) * s)
+    r, g, b = ((v, t, p), (q, v, p), (p, v, t),
+               (p, q, v), (t, p, v), (v, p, q))[i]
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def render(mode, color, bright, t):
+    """→ (header_brightness, 48字节像素)"""
+    if mode == "off":
+        return 0, bytes(48)
+    col = bytes(int(color[i:i + 2], 16) for i in (0, 2, 4))
+    if mode == "breathe":
+        # 2.5s 周期正弦呼吸；颜色靠像素缩放（像素调光已实测、header 中间值
+        # 是否为连续调光未实测——所以动画一律走像素，header 只做开关）
+        k = int(bright * (0.5 + 0.5 * math.sin(t * 2.0 * math.pi / 2.5)))
+        px = bytes(c * k // 255 for c in col) * LED_SLOTS
+        return bright, px
+    if mode == "rainbow":
+        r, g, b = hsv2rgb((t / 10.0) % 1.0, 1.0, 1.0)   # 10s 色相一周
+        px = bytes((r * bright // 255, g * bright // 255,
+                    b * bright // 255)) * LED_SLOTS
+        return bright, px
+    # solid
+    px = bytes(c * bright // 255 for c in col) * LED_SLOTS
+    return bright, px
+
+
+def build_frame(header, pixels):
+    body = [0x01, header & 0xFF] + list(pixels)
+    return bytes(body + [sum(body) & 0xFF])
+
+
+def open_port():
+    if DRY:
+        return -1
+    fd = None
+    try:
+        fd = os.open(SERIAL, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        buf = bytearray(36)
+        fcntl.ioctl(fd, TCGETS, buf)
+        _, _, cflag, _ = struct.unpack_from("IIII", buf, 0)
+        cflag = (cflag & ~RAW_CLEAR) | CS8 | B115200
+        struct.pack_into("IIII", buf, 0, 0, 0, cflag, 0)
+        fcntl.ioctl(fd, TCSETS, buf)
+        return fd
+    except OSError:
+        # A failed ioctl must not leak the descriptor: the daemon retries
+        # every couple of seconds and would run out of fds.
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+
+def drain(fd):
+    if DRY:
+        return
+    while True:
+        try:
+            if not os.read(fd, 4096):
+                return
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+
+
+def pi7(on):
+    if DRY:
+        return True
+    try:
+        with open(PI7_PATH, "w") as f:
+            f.write("1" if on else "0")
+        return True
+    except OSError:
+        return False
+
+
+def send(fd, frame):
+    if DRY:
+        return
+    os.write(fd, frame)
+    drain(fd)
+
+
+def wake(fd):
+    """同步 MCU：关×3 → 坏校验帧×1。
+
+    原厂首亮序列开头还有 白×3；真机实测它让开机进桌面时摇杆灯闪一次
+    白色，用户明确要求去掉。关帧/坏校验帧保留（协议同步），去掉白帧
+    后颜色切换链路复测正常。
+    """
+    off = build_frame(0, bytes(48))
+    body = [0x01, 0xFF] + [0x82] * 48          # 有效载荷原样，校验和故意错
+    bad = bytes(body + [(sum(body) & 0xFF) ^ 0x55])
+    for fr in (off,) * 3 + (bad,):
+        send(fd, fr)
+        time.sleep(0.033)
+
+
+def one_shot(cfg):
+    """直接硬件发一帧序列（root/可写时的即时通路）。"""
+    fd = open_port()
+    if fd is None or fd == -1:
+        return False
+    try:
+        pi7(True)
+        wake(fd)
+        t = time.monotonic()
+        for _ in range(12):
+            h, px = render(cfg["mode"], cfg["color"],
+                           int(cfg["brightness"]), time.monotonic() - t)
+            send(fd, build_frame(h, px))
+            time.sleep(0.033)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def write_state(cfg):
+    try:
+        with open(STATE_PATH, "w") as f:
+            f.write("mode=%s color=%s brightness=%s ts=%d\n" % (
+                cfg["mode"], cfg["color"], cfg["brightness"],
+                int(time.time())))
+    except OSError:
+        pass
+
+
+def read_state():
+    try:
+        with open(STATE_PATH) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def daemon():
+    cfg = load_cfg()
+    mtime = _cfg_mtime()
+    fd = None
+    # (A136) Scheduling and animation phase use the MONOTONIC clock.  A
+    # wall-clock step (NTP after boot, or a wake from standby) used to move
+    # `next_open`/`last_touch` into the future or leave them behind: a
+    # backwards step delayed the serial reconnect by the whole jump, so the
+    # LEDs stayed dark after a wake - the exact case this reconnect loop
+    # exists for.  `write_state`'s ts stays wall time: the CLI compares it
+    # with the current wall clock to judge daemon liveness.
+    next_open = 0.0
+    last_state = ""
+    last_touch = 0.0
+    t0 = time.monotonic()
+    while True:
+        # 配置热更
+        m = _cfg_mtime()
+        if m != mtime:
+            mtime = m
+            cfg = load_cfg()
+        # 连接管理（写错即重连，含待机唤醒后串口消失的场景）
+        if fd is None and time.monotonic() >= next_open:
+            fd = open_port()
+            if fd is None:
+                next_open = time.monotonic() + 2.0
+            else:
+                pi7(True)
+                wake(fd)
+        if fd is not None:
+            try:
+                t = time.monotonic() - t0
+                h, px = render(cfg["mode"], cfg["color"],
+                               int(cfg["brightness"]), t)
+                send(fd, build_frame(h, px))
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+                next_open = time.monotonic() + 1.0
+        # 状态文件：内容变化即写；另每 2s 瞎摸一次让 CLI 能判活
+        sig = "%(mode)s %(color)s %(brightness)s" % cfg
+        if sig != last_state or time.monotonic() - last_touch > 2.0:
+            write_state(cfg)
+            last_state = sig
+            last_touch = time.monotonic()
+        fps = FPS.get(cfg["mode"], 0.5)
+        time.sleep(min(1.0 / fps, 0.5))   # 上限 0.5s：配置轮询延迟有界
+
+
+def _cfg_mtime():
+    try:
+        return os.stat(CFG_PATH).st_mtime
+    except OSError:
+        return 0.0
+
+
+def apply(cmd):
+    """用户态入口：解析命令→写配置→（能碰硬件就直发）→等守护进程确认。"""
+    cfg = load_cfg()
+    if cmd in ("off", "white", "red", "green", "blue", "rainbow", "breathe"):
+        if cmd in ("white", "red", "green", "blue"):
+            cfg["mode"] = "solid"
+            cfg["color"] = {"white": "ffffff", "red": "ff2020",
+                            "green": "28ff28", "blue": "3050ff"}[cmd]
+        else:
+            cfg["mode"] = cmd
+    elif len(cmd) == 6 and all(c in "0123456789abcdefABCDEF" for c in cmd):
+        cfg["mode"] = "solid"
+        cfg["color"] = cmd.lower()
+    else:
+        print("未知模式：%s" % cmd)
+        return 2
+    if not save_cfg(cfg):
+        return 1
+    direct = one_shot(cfg)   # root 直发；普通用户失败则全靠守护进程
+    # 等守护进程状态追上（最多 1.5s）
+    want = "mode=%s color=%s brightness=%s" % (
+        cfg["mode"], cfg["color"], cfg["brightness"])
+    for _ in range(15):
+        st = read_state()
+        if want in st:
+            print("已生效：%s%s" % (want,
+                                   "" if direct else "（守护进程确认）"))
+            return 0
+        time.sleep(0.1)
+    if direct:
+        print("已直发硬件（守护进程未确认）")
+        return 0
+    print("配置已保存，但守护进程未确认（服务停了？）")
+    return 1
+
+
+HEX_ITEM = "自定义颜色…（输入6位hex）"
+OSK_FLAG = "/tmp/rg40xxv-osk"
+OSK_TOGGLE = "/usr/local/bin/rg40xxv-kbd-toggle"
+def _ui_scale():
+    try:
+        with open("/tmp/rg40xxv-ui-scale") as fh:
+            v = int(fh.read().strip())
+        return v if 1 <= v <= 3 else 1
+    except Exception:
+        return 1
+
+
+# dmenu's line height follows the font: 13px on the 640x480 panel, 26px on a
+# 1080p HDMI desktop (otherwise the picker is a one-pixel-high line at the
+# top of a 1920px screen).
+DMENU_FONT = "monospace:pixelsize=%d" % (13 * _ui_scale())
+
+
+def _dmenu_wids():
+    """X ids of mapped dmenu windows (empty set when there are none)."""
+    try:
+        r = subprocess.run(["xdotool", "search", "--class", "dmenu"],
+                           capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    out = set()
+    for tok in (r.stdout or "").split():
+        try:
+            out.add(int(tok))
+        except ValueError:
+            pass
+    return out
+
+
+def _run_dmenu(lines, prompt, osk=False):
+    """dmenu; with osk=True, raise the on-screen keyboard for it (A82).
+
+    Why the caller has to do this: dmenu calls XGrabKeyboard(), and while
+    that grab is active i3 never sees the Menu key (XF86Tools), so the
+    rg40xxv-kbd-toggle binding cannot fire and the user has no way to type
+    a hex colour - the prompt says "可直接输入6位颜色" but the keyboard
+    never comes up (reported 2026-10-24 as A75, reproducible 2026-12-07).
+    The toggle is therefore invoked directly, with the dmenu window id:
+    the resident keyboard learns which window it is serving and injects
+    keystrokes through XTEST into the grab owner, which is dmenu.  (dmenu
+    is override-redirect, so osk-frame deliberately does not resize it -
+    the menu is one line at the top and the keys only cover the bottom.)
+
+    The window is looked up after dmenu mapped (the id is brand new, so a
+    before/after diff cannot pick up a leftover prompt).  Nothing is
+    opened - and therefore nothing is closed afterwards - if the keyboard
+    was already up when we started: in that case the user already has a
+    typing surface and it belongs to somebody else.
+
+    (A132) Closing is conditional on the flag still existing.  `opened` only
+    records that WE raised it; if anything else hid it while the menu was up
+    (a direct FIFO hide, a future in-keyboard close key), a bare toggle would
+    read "flag absent -> open" and pop the keyboard back up after dmenu
+    exited.  Also use the monotonic clock for the 2s window wait, so an NTP
+    step (which can land right after boot) cannot shorten it to nothing and
+    leave the hex prompt with no keyboard.
+    """
+    if not shutil.which("dmenu"):
+        return None
+    before = _dmenu_wids() if osk else set()
+    p = subprocess.Popen(
+        ["dmenu", "-i", "-fn", DMENU_FONT, "-p", prompt],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        p.stdin.write("\n".join(lines))
+        p.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+    opened = False
+    if osk and shutil.which("xdotool") and os.access(OSK_TOGGLE, os.X_OK):
+        wid = 0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            new = _dmenu_wids() - before
+            if new:
+                wid = max(new)
+                break
+            time.sleep(0.05)
+        if wid and not os.path.exists(OSK_FLAG):
+            try:
+                subprocess.run([OSK_TOGGLE, "0x%x" % wid], timeout=8,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            opened = os.path.exists(OSK_FLAG)
+    try:
+        out = p.stdout.read()
+        p.wait()
+    finally:
+        if opened and os.path.exists(OSK_FLAG):
+            try:
+                subprocess.run([OSK_TOGGLE], timeout=8,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return (out or "").strip()
+
+
+def hex_menu():
+    """Second stage: free text entry with the keyboard raised."""
+    # No line may contain a run that the typed text could match, or dmenu
+    # would return the highlighted hint instead of the input (A51 root
+    # cause 1, measured).  This hint contains no hex sequence on purpose.
+    sel = _run_dmenu(["输入6位颜色后按 Enter"], "颜色 rrggbb", osk=True)
+    if sel is None:
+        print("无 dmenu；可用命令：rg40xxv-rgb <rrggbb>")
+        return 2
+    if not sel:
+        return 0
+    norm = sel.replace(" ", "").lstrip("#").lower()
+    if len(norm) == 6 and all(c in "0123456789abcdef" for c in norm):
+        return apply(norm)
+    print("无法识别：%s（需要6位十六进制，如 00ff88）" % sel)
+    return 2
+
+
+def menu():
+    if not shutil.which("dmenu"):
+        print("无 dmenu；可用命令：%s" % "|".join(
+            m[1] for m in MENU) + "|<rrggbb>")
+        return 2
+    # No hex-looking sample in the hint: dmenu -i would filter the typed
+    # text against it and Enter could return the hint itself (A51).
+    lines = [m[0] for m in MENU] + [HEX_ITEM]
+    # (A76) dmenu's built-in font is sized in points, so it follows
+    # Xft.dpi.  When A48 set that to 192 the bar grew 22px -> 41px on this
+    # 640x480 panel and swallowed the top of the desktop.  A pixel-size
+    # font is dpi-independent, so the menu stays 22px whatever the density
+    # (A77 has since pinned dpi back to 96).
+    sel = _run_dmenu(lines, "摇杆灯效")
+    if sel is None:
+        print("无 dmenu；可用命令：rg40xxv-rgb <rrggbb>")
+        return 2
+    if not sel:
+        return 0
+    if sel == HEX_ITEM:
+        return hex_menu()
+    for name, mode, color in MENU:
+        if sel == name:
+            return apply(color if color else mode)
+    # 规范化：dmenu 无匹配时原样回吐输入（可带 #/大小写/空格），与 main() 同口径
+    norm = sel.replace(" ", "").lstrip("#").lower()
+    if len(norm) == 6 and all(c in "0123456789abcdef" for c in norm):
+        return apply(norm)
+    print("无法识别：%s（选菜单项，或直接输入6位颜色如 00ff88）" % sel)
+    return 2
+
+
+def status():
+    cfg = load_cfg()
+    st = read_state()
+    print("配置: mode=%s color=%s brightness=%s  (%s)" % (
+        cfg["mode"], cfg["color"], cfg["brightness"], CFG_PATH))
+    if st:
+        parts = dict(p.split("=", 1) for p in st.split() if "=" in p)
+        age = int(time.time()) - int(parts.get("ts", 0))
+        print("守护进程: %s  (状态%d秒前更新%s)" % (
+            st, age, "，活跃" if age < 5 else "，疑似停了"))
+    else:
+        print("守护进程: 无状态文件（未运行）")
+
+
+def main(argv):
+    if len(argv) < 2:
+        return menu()
+    cmd = argv[1].strip().lstrip("#").lower()
+    if cmd == "daemon":
+        return daemon()
+    if cmd == "status":
+        status()
+        return 0
+    if cmd in ("help", "-h", "--help"):
+        print(__doc__)
+        return 0
+    return apply(cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

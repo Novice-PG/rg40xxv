@@ -1,0 +1,112 @@
+// RG40XXV system preferences for Firefox ESR.
+//
+// Why this file exists: the box has 975MB RAM. Out of the box Firefox asked
+// for 8 web content processes and parked ~350-460MB in swap *while idle*;
+// video playback filled the whole 488MB swap (measured 487.5/487.8 used),
+// after which the main process went into state=D and the machine stalled
+// system-wide (scp collapsed to ~500B/s while writing a fresh screenshot).
+// Full diagnostic trail: RG40xxV/docs/HARDWARE.md.
+//
+// How it is loaded: Debian treats every *.js in /etc/firefox-esr/ as a system
+// pref file. Verified on hardware with a file:// homepage probe placed as the
+// LAST line of this file -- the probe rendered, which proves the whole file
+// parses end to end. Installed alongside the packaged firefox-esr.js; files
+// load in name order (firefox-esr.js < rg40xxv.js) so we win any tie.
+//
+// Encoding: 7-bit ASCII is not required (an earlier draft had Chinese
+// characters in a comment and the probe still applied). It is kept ASCII only
+// so the file diffs cleanly against the packaged one.
+//
+// Verification status of each pref -- measured, not assumed:
+//
+//   dom.ipc.processCount(.webIsolated)  EFFECT UNVERIFIED
+//     A/B with 10 cross-origin tabs (different site = different Fission
+//     process): 12 content processes with this file present, 11 without.
+//     So on ESR 153 these caps do not constrain Fission site processes -- and
+//     even the engine default of 8 was not respected by the count. Kept
+//     because it is the documented knob and costs nothing; the real memory
+//     lever was zram sizing (see /etc/default/armbian-zram-config). Disabling
+//     Fission (fission.autostart=false) would make the cap bite but trades
+//     away site isolation, so it was deliberately NOT done.
+//
+//   browser.sessionstore.resume_from_crash  INEFFECTIVE here
+//     A crashed session was still restored with this set to false, so the
+//     pref no longer gates that behaviour in ESR 153. Kept only as a hint;
+//     do not rely on it in tests -- when probing startup prefs, delete
+//     profile/sessionstore*.jsonlz4 first or the restore will mask the result.
+//
+//   browser.cache.disk.enable, browser.cache.memory.capacity,
+//   media.hardware-video-decoding.enabled, browser.startup.page,
+//   app.update.enabled, extensions.update.enabled
+//     Applied as defaults (whole-file parse proven above). Video decode:
+//     A41 installed the v4l2_request VA-API driver (libva-v4l2_request
+//     fork iconidentify, built against libva 2.22) on top of the cedrus
+//     VPU, so hardware decode is ON below -- proven with mpv first
+//     (vaapi: "Using hardware decoding (vaapi)", 720p H264 300 frames,
+//     user CPU 3.6s hardware vs 9.97s software).
+//
+// What we deliberately do NOT touch:
+//   * layers/gfx prefs -- GPU compositing already works (WebRender on
+//     Mali-G31 Panfrost, WebGL 3.1). WEBRENDER_COMPOSITOR and
+//     DMABUF_SURFACE_EXPORT are blocklisted by gfxInfo with crash reports
+//     pending; forcing a blocklisted path back on is how you turn "slow" into
+//     "hard hang".
+//   * hardware video decoding prefs -- intentionally ON since A41, see below.
+
+// --- memory: cap web content processes (engine default 8) -----------------
+// Honest status above. Kept at 2 because this device realistically has 1-2
+// tabs open on a 640x480 screen.
+pref("dom.ipc.processCount", 2);
+pref("dom.ipc.processCount.webIsolated", 2);
+
+// --- keep Firefox off the SD card ----------------------------------------
+// Root is SD32G, an intermittently faulty card that can remount read-only.
+// An HTTP disk cache is pure write amplification for no benefit here.
+pref("browser.cache.disk.enable", false);
+// Memory cache cap. The unbounded default was part of the 700MB idle figure;
+// 32MB is plenty for a couple of tabs.
+pref("browser.cache.memory.capacity", 32768);
+
+// --- video decode: hardware (A41, v4l2_request VA-API driver) --------------
+// Driver: /usr/lib/aarch64-linux-gnu/dri/v4l2_request_drv_video.so
+// (libva-v4l2_request fork iconidentify, built against libva 2.22 so the
+// init symbol is __vaDriverInit_1_22 and matches the shipped libva2).
+// Firefox also needs two env vars; they are set in the .desktop Exec lines
+// and /etc/profile.d/rg40xxv-firefox-vaapi.sh (terminal launches):
+//   LIBVA_DRIVER_NAME=v4l2_request  -- libva cannot guess this driver name
+//   MOZ_DISABLE_RDD_SANDBOX=1       -- the RDD sandbox blocks open/ioctl on
+//                                      /dev/video* and /dev/media*, which
+//                                      this driver needs (its README)
+// Codec coverage of this driver: H264, HEVC, VP8, VP9, AV1, MPEG2.
+pref("media.hardware-video-decoding.enabled", true);
+pref("media.ffmpeg.vaapi.enabled", true);
+
+// --- deterministic, cheap startup ----------------------------------------
+pref("browser.startup.page", 1);
+pref("browser.sessionstore.resume_from_crash", false);
+
+// --- stop the built-in updater -------------------------------------------
+// Firefox's own updater cannot write /usr/lib without root anyway; all it
+// does is burn CPU, network and SD writes.
+pref("app.update.enabled", false);
+pref("extensions.update.enabled", false);
+
+// --- A48 attempt 1: HiDPI on the 4" 640x480 ~200 physical PPI panel ------
+// TRIED 2.0 (2026-10-10) and REVERTED the same day: it doubles the UI but
+// shrinks the page's logical viewport to 320 CSS px - the user saw LESS
+// of every page, which is the opposite of the ask ("看不到全页面" = want
+// the page to FIT the 640px screen, not a bigger UI). Kept at 1.0 as the
+// explicit default; page-fit is a separate problem (see tasks A48).
+pref("layout.css.devPixelsPerPx", "1.0");
+
+// --- A48 page-fit: masquerade as a phone so sites serve their MOBILE edition
+// (2026-10-10, user picked option 1) ------------------------------------------------
+// Why: the desktop Firefox has no viewport-fit - a 640px window renders the
+// page at 640 CSS px and any non-responsive site overflows sideways. Mobile
+// editions are fluid by design: served to a phone UA they reflow to the
+// window and the WHOLE page fits (the phone-browser behaviour the user
+// asked for). One pref, fully reversible: about:config -> delete
+// general.useragent.override (a desktop-UA session can also be had with
+// about:config -> general.useragent.override -> reset).
+// Android 14 + Chrome 131 (current-ish, both stable signals for CDNs).
+pref("general.useragent.override", "Mozilla/5.0 (Linux; Android 14; SM-S9180) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36");

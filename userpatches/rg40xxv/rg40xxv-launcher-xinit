@@ -1,0 +1,32 @@
+#!/bin/sh
+# A138: minimal X session for the graphical card-carousel launcher.
+#
+# There is no window manager: the launcher is a fixed 640x480 undecorated
+# window, so we must give it X input focus ourselves.  Wait for the window
+# to exist, then keep focusing until X reports it as the focus window (the
+# first attempt often lands before it is viewable).  gp2kb's uinput keyboard
+# (d-pad -> arrows, A -> Enter, B -> Esc) then drives the launcher.
+xsetroot -solid '#0b1220' 2>/dev/null || true
+
+# Apply the same display policy as the desktop session (HDMI native 1080p,
+# DSI when unplugged) before the launcher measures the screen; otherwise X
+# may still be at the 640x480 fallback when the window is created.
+/usr/local/bin/rg40xxv-hdmi apply >>/tmp/rg40xxv-hdmi-x.log 2>&1 || true
+sleep 0.5
+
+/usr/local/bin/rg40xxv-launcher >>/tmp/rg40xxv-launcher.log 2>&1 &
+lid=$!
+
+wid=$(xdotool search --sync --name "^RG40XXV Launcher$" 2>/dev/null | head -1)
+if [ -n "$wid" ]; then
+    i=0
+    while [ "$i" -lt 40 ]; do
+        xdotool windowfocus "$wid" >/dev/null 2>&1 || true
+        [ "$(xdotool getwindowfocus 2>/dev/null)" = "$wid" ] && break
+        sleep 0.2
+        i=$((i + 1))
+    done
+fi
+xdotool mousemove 0 0 2>/dev/null || true
+
+wait "$lid"

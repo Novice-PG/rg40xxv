@@ -1,0 +1,20 @@
+/* A48/A53-2 batch A (2026-10-10): GTK3 application CSS.
+ *
+ * A53-2: gpicview 0.3.1 is GTK3 (a .gtkrc-2.0 does nothing - measured),
+ * its bottom toolbar is a GtkBox of GtkButtons whose themed padding
+ * pushes the size requisition to 652px, while the 640x480 screen gives
+ * i3's client only 636px - so the rightmost tool buttons were clipped
+ * (WM_NORMAL_HINTS: "program specified minimum size: 652 by 84").
+ * Squeezing button padding to 2px drops the requisition to ~400x80:
+ * the whole toolbar fits with room to spare (measured on hardware,
+ * min hint 328x76 at 0px / 400x80 at 2px, content right edge 633->482).
+ *
+ * Side effect on other GTK3 apps (featherpad measured): buttons a
+ * little tighter - acceptable, kept at 2px for breathing room.
+ *
+ * DPI pairing: Xft.dpi=96 lives in ~/.Xresources (rg40xxv-theme); the
+ * 192 value from A48 was reverted in A77 because it doubled every Xft
+ * client on a 640x480 panel.  Firefox keeps its own
+ * layout.css.devPixelsPerPx=1.0 in the baked profile (A48).
+ */
+box > button { padding: 2px; min-width: 0; }

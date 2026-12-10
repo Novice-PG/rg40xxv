@@ -1,0 +1,13 @@
+[Profile0]
+Name=default
+IsRelative=1
+Path=rg40xxv.default-release
+Default=1
+
+[Install3B6073811A6ABF12]
+Default=rg40xxv.default-release
+Locked=1
+
+[General]
+StartWithLastProfile=1
+Version=2

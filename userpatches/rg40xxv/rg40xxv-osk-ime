@@ -1,0 +1,122 @@
+#!/usr/bin/python3
+"""fcitx5 kimpanel panel for the rg40xxv on-screen keyboard.
+
+Owns org.kde.impanel / org.kde.impanel2 and exports /org/kde/impanel
+with interface org.kde.impanel2 - exactly the contract measured on
+hardware: fcitx5's kimpanel UI addon only ever calls SetLookupTable
+(labels + candidate words + cursor) and SetSpotRect, while visibility
+and the preedit/aux text arrive as broadcast signals on path /kimpanel,
+interface org.kde.kimpanel.inputmethod.
+
+State is published as one JSON line in an atomically replaced file in
+/dev/shm; rg40xxv-osk re-reads it between key presses and on its select
+tick, so the candidate strip above the first key row stays current.
+Started by .xinitrc for the whole session: fcitx5 only sends lookup
+tables to a panel that owns the name, so the owner must exist before
+composing starts."""
+
+import json
+import os
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+STATE = "/dev/shm/rg40xxv-ime.json"
+PANEL_NAME = "org.kde.impanel"
+PANEL_NAME2 = "org.kde.impanel2"
+PANEL_PATH = "/org/kde/impanel"
+PANEL_IFACE = "org.kde.impanel2"
+SIGNAL_PATH = "/kimpanel"
+SIGNAL_IFACE = "org.kde.kimpanel.inputmethod"
+
+state = {
+    "show": False,
+    "labels": [],
+    "words": [],
+    "cursor": -1,
+    "preedit": "",
+    "aux": "",
+}
+
+# Keep strong references: dbus-python releases the requested name (and
+# unregisters the exported object) when the BusName/Object is garbage
+# collected - measured: unheld names died 1.6 ms after acquisition.
+_held = []
+
+
+def publish():
+    tmp = STATE + ".t"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(state, fh, ensure_ascii=False)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+class Panel(dbus.service.Object):
+    @dbus.service.method(PANEL_IFACE, in_signature="asasasbbii",
+                         out_signature="")
+    def SetLookupTable(self, labels, words, comments, has_prev, has_next,
+                       cursor, page_size):
+        state["labels"] = [str(x) for x in labels]
+        state["words"] = [str(x) for x in words]
+        state["cursor"] = int(cursor)
+        publish()
+
+    @dbus.service.method(PANEL_IFACE, in_signature="iiii",
+                         out_signature="")
+    def SetSpotRect(self, x, y, w, h):
+        # Text cursor position in the client - our strip is fixed above
+        # the keyboard's first row, so this is acknowledged only.
+        pass
+
+
+def on_show_lookup_table(visible, *_):
+    state["show"] = bool(visible)
+    publish()
+
+
+def on_preedit(text, cand, *_):
+    state["preedit"] = str(text)
+    publish()
+
+
+def on_aux(text, cand, *_):
+    state["aux"] = str(text)
+    publish()
+
+
+def main():
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    for name in (PANEL_NAME, PANEL_NAME2):
+        try:
+            _held.append(dbus.service.BusName(name, bus))
+        except Exception as exc:
+            print("own %s failed: %r" % (name, exc), flush=True)
+    _held.append(Panel(bus, PANEL_PATH))
+
+    matches = []
+    matches.append(bus.add_signal_receiver(
+        on_show_lookup_table, dbus_interface=SIGNAL_IFACE,
+        path=SIGNAL_PATH, signal_name="ShowLookupTable"))
+    matches.append(bus.add_signal_receiver(
+        on_preedit, dbus_interface=SIGNAL_IFACE,
+        path=SIGNAL_PATH, signal_name="UpdatePreeditText"))
+    matches.append(bus.add_signal_receiver(
+        on_aux, dbus_interface=SIGNAL_IFACE,
+        path=SIGNAL_PATH, signal_name="UpdateAux"))
+    _held.extend(matches)
+    # Any other update means the composition changed - keep show/words in
+    # step by watching ShowLookupTable above; publish initial state now.
+    publish()
+    print("rg40xxv-osk-ime: panel owner ready, state -> %s" % STATE,
+          flush=True)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

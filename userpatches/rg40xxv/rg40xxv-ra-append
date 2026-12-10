@@ -1,0 +1,117 @@
+#!/bin/sh
+# Write a RetroArch append config for the current display and the second
+# SD card's KNULLI-style layout, then print its path (nothing if empty).
+#
+#  - HDMI connected: pick connector #2 and a standard 1080p60 timing.
+#  - /mnt/sd2/bios: use the card's BIOS set (read-only).
+#  - args: [platform] [core-base]
+#    When the card has saves_RA/Roms/<platform>/, point save/state at
+#    <platform>/<core display name>, matching the card's layout.
+OUT="${XDG_RUNTIME_DIR:-/tmp}/rg40xxv-ra-append.cfg"
+PLAT="$1"
+CORE="$2"
+
+: > "$OUT" 2>/dev/null || exit 0
+
+for s in /sys/class/drm/card*-HDMI-A-1/status; do
+    [ -f "$s" ] || continue
+    if grep -q "^connected" "$s" 2>/dev/null; then
+        printf 'video_monitor_index = "2"\n' >> "$OUT"
+        printf 'crt_switch_timings = "1920 0 88 44 148 1080 0 4 5 36 0 0 1 60 0 148500000 0"\n' >> "$OUT"
+    fi
+    break
+done
+
+if [ -d /mnt/sd2/bios ]; then
+    printf 'system_directory = "/mnt/sd2/bios"\n' >> "$OUT"
+fi
+
+# In-game FPS overlay, toggled from the launcher's settings page.  The
+# launcher persists the switch in its state file; this append config is
+# regenerated on every game launch.  The counter must be plain text: turn
+# off RetroArch's message background and colour the text to match the
+# launcher theme (the launcher writes the accent as three floats).
+STATE="${HOME:-/home/anbernic}/.local/share/rg40xxv/launcher.json"
+printf 'video_msg_bgcolor_enable = "false"\n' >> "$OUT"
+THEME="${HOME:-/home/anbernic}/.local/share/rg40xxv/theme"
+if [ -r "$THEME" ]; then
+    read -r _tr _tg _tb < "$THEME" 2>/dev/null
+    if [ -n "$_tr" ] && [ -n "$_tg" ] && [ -n "$_tb" ]; then
+        printf 'video_msg_color_r = "%s"\n' "$_tr" >> "$OUT"
+        printf 'video_msg_color_g = "%s"\n' "$_tg" >> "$OUT"
+        printf 'video_msg_color_b = "%s"\n' "$_tb" >> "$OUT"
+    fi
+fi
+if grep -q '"show_fps": *true' "$STATE" 2>/dev/null; then
+    printf 'fps_show = "true"\n' >> "$OUT"
+fi
+
+# Core file name -> directory name used by the card's saves layout.
+save_dir_name() {
+    case "$1" in
+        fceumm) echo "FCEUmm" ;;
+        snes9x|snes9x2010) echo "Snes9x" ;;
+        genesis_plus_gx) echo "Genesis Plus GX" ;;
+        mgba) echo "mGBA" ;;
+        gambatte) echo "Gambatte" ;;
+        pcsx_rearmed) echo "PCSX-ReARMed" ;;
+        fbneo) echo "FinalBurn Neo" ;;
+        fbalpha2012_cps1) echo "FB Alpha 2012 CPS-1" ;;
+        fbalpha2012_cps2) echo "FB Alpha 2012 CPS-2" ;;
+        fbalpha2012_cps3) echo "FB Alpha 2012 CPS-3" ;;
+        mame2010) echo "MAME 2010" ;;
+        mame2003_plus) echo "MAME 2003-Plus" ;;
+        flycast) echo "Flycast" ;;
+        melonds) echo "melonDS" ;;
+        mupen64plus_next) echo "Mupen64Plus-Next" ;;
+        mednafen_pce_fast) echo "Beetle PCE Fast" ;;
+        mednafen_pce) echo "Beetle PCE" ;;
+        mednafen_wswan) echo "Beetle WonderSwan" ;;
+        mednafen_ngp) echo "Beetle NeoPop" ;;
+        bluemsx) echo "blueMSX" ;;
+        stella) echo "Stella" ;;
+        prosystem) echo "ProSystem" ;;
+        atari800) echo "Atari800" ;;
+        hatari) echo "Hatari" ;;
+        puae) echo "PUAE" ;;
+        vice_x64) echo "VICE x64" ;;
+        dosbox_pure) echo "DOSBox-pure" ;;
+        handy) echo "Handy" ;;
+        mednafen_vb) echo "Beetle VB" ;;
+        neocd) echo "NeoCD" ;;
+        retro8) echo "Retro8" ;;
+        scummvm) echo "ScummVM" ;;
+        gearsystem) echo "GearSystem" ;;
+        picodrive) echo "PicoDrive" ;;
+        yabasanshiro) echo "YabaSanshiro" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+if [ -n "$PLAT" ] && [ -d /mnt/sd2/saves_RA/Roms ]; then
+    FREE=$(df -m /mnt/sd2 2>/dev/null | awk 'NR==2{print $4}')
+    case "$FREE" in ''|*[!0-9]*) FREE=0 ;; esac
+    # Never fill the second card with saves: below 200 MB fall back to the
+    # internal card's default save directories.
+    [ "$FREE" -le 200 ] && PLAT=""
+fi
+
+if [ -n "$PLAT" ] && [ -d /mnt/sd2/saves_RA/Roms ]; then
+    NAME=$(save_dir_name "$CORE")
+    SD="/mnt/sd2/saves_RA/Roms/$PLAT/$NAME"
+    ST="/mnt/sd2/states_RA/Roms/$PLAT/$NAME"
+    mkdir -p "$SD" "$ST" 2>/dev/null || true
+    # A160: the stock/original card may be mounted read-only.  Only point
+    # save/state at it when the directory is actually writable; otherwise
+    # skip the override and let RetroArch use the internal defaults (saves
+    # must never fail silently, and we must not write to the stock card).
+    [ -d "$SD" ] && [ -w "$SD" ] && printf 'savefile_directory = "%s"\n' "$SD" >> "$OUT"
+    [ -d "$ST" ] && [ -w "$ST" ] && printf 'savestate_directory = "%s"\n' "$ST" >> "$OUT"
+fi
+
+if [ -s "$OUT" ]; then
+    echo "$OUT"
+else
+    rm -f "$OUT" 2>/dev/null
+fi
+exit 0

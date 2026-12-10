@@ -1,0 +1,15 @@
+[Unit]
+Description=RG40XXV second SD card ROM partition (read-only)
+After=dev-mmcblk1p1.device
+Before=rg40xxv-launcher-session.service
+
+[Mount]
+What=/dev/mmcblk1p1
+Where=/mnt/sd2
+Type=vfat
+# Read-only on purpose: this is the stock ROM card.  The launcher scans it
+# but nothing on the device ever writes to it.
+Options=rw,noatime,nofail,uid=1000,gid=1000,fmask=0000,dmask=0000
+
+[Install]
+WantedBy=multi-user.target

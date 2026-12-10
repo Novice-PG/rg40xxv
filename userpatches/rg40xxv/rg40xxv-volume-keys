@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+"""Global volume keys for RG40XXV (A148).
+
+The kernel exposes the side volume keys as a separate input device
+("gpio-keys-volume", KEY_VOLUMEUP/DOWN/MUTE).  The i3 desktop binds those
+X keys, but the launcher session and RetroArch KMS have no i3, so the keys
+did nothing there.  This daemon reads the evdev device directly and drives
+the same /usr/local/bin/rg40xxv-volume helper (wpctl first, amixer
+fallback), which changes the system-wide default sink.
+
+When i3 is running the X binding already handles the key; the daemon skips
+then so a single press is never applied twice.
+
+Set RG40XXV_VOLUME_DEV=/dev/input/eventN to test against a fake device.
+"""
+
+import glob
+import json
+import os
+import re
+import subprocess
+import time
+
+import evdev
+from evdev import ecodes
+
+HELPER = "/usr/local/bin/rg40xxv-volume"
+DEV_OVERRIDE = os.environ.get("RG40XXV_VOLUME_DEV", "")
+# The launcher polls this file to draw its volume OSD.  The daemon is a
+# *user* service, so prefer the session runtime dir (writable by anbernic);
+# /run is only a fallback for a root-run instance.  The launcher checks the
+# same list.
+STATE_NAME = "rg40xxv-volume.json"
+
+
+def state_path():
+    for base in (os.environ.get("XDG_RUNTIME_DIR"), "/run", "/tmp"):
+        if base and os.path.isdir(base) and os.access(base, os.W_OK):
+            return os.path.join(base, STATE_NAME)
+    return os.path.join("/tmp", STATE_NAME)
+
+
+VOLUME_STATE = state_path()
+MIXERS = ("Line Out", "DAC", "Master", "Headphone", "Speaker",
+          "Power Amplifier", "PCM")
+
+
+def log(msg):
+    try:
+        with open("/tmp/rg40xxv-volume-keys.log", "a") as fh:
+            fh.write("%.0f %s\n" % (time.time(), msg))
+    except OSError:
+        pass
+
+
+def find_device():
+    if DEV_OVERRIDE:
+        try:
+            return evdev.InputDevice(DEV_OVERRIDE)
+        except OSError:
+            return None
+    for path in sorted(glob.glob("/dev/input/event*")):
+        try:
+            dev = evdev.InputDevice(path)
+        except OSError:
+            continue
+        if dev.name == "gpio-keys-volume":
+            return dev
+    return None
+
+
+def i3_running():
+    try:
+        return subprocess.run(["pgrep", "-x", "i3"],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def read_volume():
+    """Current sink volume as (percent, muted), or None."""
+    try:
+        out = subprocess.check_output(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            stderr=subprocess.DEVNULL, timeout=2).decode()
+        pct = int(round(float(out.split()[1]) * 100))
+        return max(0, min(100, pct)), "[MUTED]" in out
+    except Exception:
+        pass
+    for ctl in MIXERS:
+        try:
+            out = subprocess.check_output(
+                ["amixer", "sget", ctl], stderr=subprocess.DEVNULL,
+                timeout=2).decode()
+        except Exception:
+            continue
+        if "volume" not in out and "switch" not in out:
+            continue
+        m = re.search(r"\[(\d+)%\]", out)
+        if not m:
+            continue
+        muted = re.search(r"\[off\]", out) is not None
+        return int(m.group(1)), muted
+    return None
+
+
+def publish():
+    vol = read_volume()
+    if vol is None:
+        return
+    pct, muted = vol
+    data = {"pct": pct, "muted": muted, "seq": time.time_ns()}
+    try:
+        tmp = VOLUME_STATE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, VOLUME_STATE)
+    except OSError as exc:
+        log("state write failed: %s" % exc)
+
+
+def apply(delta):
+    try:
+        subprocess.run([HELPER, delta], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=3)
+        log("volume %s" % delta)
+        publish()
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("volume %s failed: %s" % (delta, exc))
+
+
+def main():
+    log("start")
+    while True:
+        dev = find_device()
+        if dev is None:
+            time.sleep(2)
+            continue
+        log("device %s (%s)" % (dev.path, dev.name))
+        try:
+            for ev in dev.read_loop():
+                if ev.type != ecodes.EV_KEY:
+                    continue
+                if ev.value not in (1, 2):      # press / autorepeat
+                    continue
+                if ev.code == ecodes.KEY_VOLUMEUP:
+                    delta = "5%+"
+                elif ev.code == ecodes.KEY_VOLUMEDOWN:
+                    delta = "5%-"
+                elif ev.code == ecodes.KEY_MUTE:
+                    delta = "toggle"
+                else:
+                    continue
+                if i3_running():
+                    continue
+                apply(delta)
+        except OSError:
+            try:
+                dev.close()
+            except Exception:
+                pass
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

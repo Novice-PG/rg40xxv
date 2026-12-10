@@ -1,0 +1,14 @@
+[Unit]
+Description=RG40XX V analog stick RGB LED daemon (uart5/ttyS2)
+# multi-user 时 ttyS2 与 leds sysfs 均已注册；PI7 上电与首亮 wake 序列
+# 在进程内完成（diag 70.11 实证序列：白→关→坏校验→有效帧）
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rg40xxv-rgb daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

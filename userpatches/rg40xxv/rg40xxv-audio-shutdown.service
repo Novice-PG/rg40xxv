@@ -1,0 +1,13 @@
+[Unit]
+Description=RG40XXV: mute codec before shutdown (A144)
+DefaultDependencies=no
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/rg40xxv-audio-mute
+
+[Install]
+WantedBy=multi-user.target

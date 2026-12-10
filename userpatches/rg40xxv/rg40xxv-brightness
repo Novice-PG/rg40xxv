@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""rg40xxv-brightness — 屏幕亮度调节 GUI (A26)
+
+硬件: /sys/class/backlight/backlight (pwm-backlight, max=2499 原始值,
+      驱动链 platform/backlight → pwm-backlight; DSI-1 面板)
+写入: logind Session.SetBrightness —— 在图形会话(seat0)内免 root。
+      (2026-10-03 真机实测: su/ssh 会话发起报 NotYourDevice "no seat",
+       从 i3 会话内发起 1250→1350→1250 全部即时生效)
+      → 因此本程序必须由桌面图标/i3 启动(图形会话), 不能从 ssh 裸跑。
+读取: sysfs brightness 只读可读, 直接读。
+风格: 与 OSK 一致 —— 配色取 ~/.config/rg40xxv/theme 昼夜两套,
+      等宽 CJK 居中, 焦点态 = 加粗深边框 + 底色微深, 无渐变阴影。
+      accent 与 rofi/桌面选中同色 (day #3d6fb4 / night #7fb2e8)。
+操作: ←→ 1%  PgUp/PgDn 10%  Home 最暗(5%)  End 最亮  Esc 关闭
+      (手柄: D-pad=方向键, A=Enter, B=Esc —— 无物理键盘可用)
+      窗口自己调 i3-msg [title=...] 浮动居中(不改 i3 config、不 reload)。
+下限 5%: 0 = 全黑, 掌机无物理键盘难自救, 故钳底。
+"""
+
+import os
+import fcntl
+import stat
+import sys
+
+# ------------------------------------------- A40② 常驻唤醒 (osk 族同款)
+# 快路径只吃上面三个标准库, 必须先于 rg40xxv_gtklib (它顶部 import gi) ——
+# 双击→唤醒不付 ~1.0s 解释器+GTK 全家硬成本 (A40 一期实测地板 ~1.1s)。
+RESIDENT_FIFO = "/tmp/rg40xxv-brightness.ctl"
+RESIDENT_LOCK = "/tmp/rg40xxv-brightness.lock"
+
+
+def _resident_alive():
+    """True only when a process still owns the resident lock.
+
+    Not the pid in the file: after a crash it can be recycled by an unrelated
+    process, so `kill(pid, 0)` would keep saying "alive", the launcher would
+    write to a FIFO nobody reads and exit, and the app would never open until
+    reboot.  flock is released by the kernel when the owner dies.
+    """
+    try:
+        fd = os.open(RESIDENT_LOCK, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True                 # held: a real live resident
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _maybe_wake():
+    """A40② 快路径: 常驻在位 → FIFO 写 'show' 即退 (~50ms 量级)。
+
+    --resident = 会话预热自身, 不拦; --show = 显式唤醒(给调用方); 无参
+    双击且常驻在位同样唤醒。任何失败 (FIFO 无读者 ENXIO / 常驻刚死)
+    都落回完整冷启 —— 冷启会 take_lock 自愈成新常驻。
+    """
+    argv = sys.argv[1:]
+    if "--resident" in argv:
+        return
+    if "--show" not in argv and not _resident_alive():
+        return
+    try:
+        fd = os.open(RESIDENT_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        os.write(fd, b"show\n")
+    finally:
+        os.close(fd)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    _maybe_wake()
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rg40xxv_gtklib import build_css, float_via_i3, prep_float  # noqa: E402
+
+import dbus
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+BACKLIGHT = "/sys/class/backlight/backlight"
+WIN_TITLE = "屏幕亮度"
+MIN_PCT = 5  # 安全下限, 见 docstring
+
+CSS = """
+window { background-color: %(bg)s; }
+window label.title {
+  color: %(fg)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 17px; font-weight: bold; letter-spacing: 8px;
+}
+window label.value {
+  color: %(accent)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 26px; font-weight: bold; min-width: 92px;
+}
+window label.hint {
+  color: %(sub)s; font-family: "Noto Sans Mono CJK SC","Noto Sans Mono CJK CN",monospace;
+  font-size: 11px;
+}
+scale trough {
+  background: %(trough)s; border: 1px solid %(border)s;
+  border-radius: 6px; min-height: 12px;
+}
+scale highlight { background: %(accent)s; border-radius: 6px; }
+scale slider {
+  background: %(fg)s; border: 2px solid %(border)s; border-radius: 50%%;
+  min-width: 26px; min-height: 26px;
+}
+/* OSK 口径: 选中/焦点 = 加粗深边框 + 底色微深 */
+scale:focus slider {
+  border-width: 3px; border-color: %(border)s; background: %(hilite)s;
+}
+scale:focus trough { border-width: 2px; }
+"""
+
+
+_LOCK_FD = None    # kept open for the process lifetime: this holds the flock
+
+
+def take_lock():
+    """A40② 常驻单实例 (osk 同族): 二开正常被 _maybe_wake 拦, 此处兜底.
+
+    flock, not the pid in the file: a recycled live pid used to make every
+    new instance exit as a "second instance" until reboot.  The kernel drops
+    the lock when the owner dies; the pid stays as a cheap hint for others.
+    """
+    global _LOCK_FD
+    try:
+        fd = os.open(RESIDENT_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        pass
+    _LOCK_FD = fd
+    return True
+
+
+def fifo_setup():
+    """建/校正 FIFO, 读端非阻塞打开 (无写者时 open 也成功)。"""
+    try:
+        if not stat.S_ISFIFO(os.stat(RESIDENT_FIFO).st_mode):
+            os.unlink(RESIDENT_FIFO)
+    except OSError:
+        pass
+    try:
+        os.mkfifo(RESIDENT_FIFO)
+    except OSError:
+        pass
+    return os.open(RESIDENT_FIFO, os.O_RDONLY | os.O_NONBLOCK)
+
+
+def read_int(name):
+    with open(os.path.join(BACKLIGHT, name)) as f:
+        return int(f.read().strip())
+
+
+def set_brightness(value):
+    """经 logind 写亮度 — 图形会话内免 root (真机实测路径)。"""
+    bus = dbus.SystemBus()
+    obj = bus.get_object(
+        "org.freedesktop.login1", "/org/freedesktop/login1/session/auto"
+    )
+    obj.SetBrightness(
+        "backlight", "backlight", int(value),
+        dbus_interface="org.freedesktop.login1.Session",
+    )
+
+
+class BrightnessWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, maxv, curv):
+        super().__init__(application=app, title=WIN_TITLE)
+        self.set_default_size(470, 150)
+        self.set_resizable(False)
+        prep_float(self)   # float on first map (no tiled full-screen flash)
+        self.maxv = maxv
+
+        # A125: keep the provider so a day/night switch is applied to this
+        # resident window when it is shown again, instead of leaving the
+        # background/title/entry in the old palette.
+        self._theme, self._css = build_css(CSS)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_border_width(14)
+        self.add(root)
+
+        title = Gtk.Label(label=WIN_TITLE)
+        title.get_style_context().add_class("title")
+        root.pack_start(title, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        root.pack_start(row, False, False, 0)
+
+        self.scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, MIN_PCT, 100, 1
+        )
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.set_size_request(-1, 40)
+        self.scale.connect("value-changed", self.on_value)
+        row.pack_start(self.scale, True, True, 0)
+
+        self.value_label = Gtk.Label(label="")
+        self.value_label.get_style_context().add_class("value")
+        row.pack_end(self.value_label, False, False, 0)
+
+        hint = Gtk.Label(label="←→ 调节   PgUp/PgDn 十档   Esc 关闭")
+        hint.get_style_context().add_class("hint")
+        root.pack_start(hint, False, False, 0)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("delete-event", self.on_delete)   # A40②: 关闭=藏
+        self.connect("destroy", lambda *_: app.quit())
+
+        # 初始值 = 当前亮度(钳到下限); 触发的 value-changed 写回原值, 无害
+        pct = round(curv * 100.0 / maxv)
+        self.scale.set_value(max(MIN_PCT, min(100, pct)))
+        self.scale.grab_focus()
+        float_via_i3(WIN_TITLE)
+
+    def on_value(self, scale):
+        v = scale.get_value()
+        self.value_label.set_text("%.0f%%" % v)
+        try:
+            set_brightness(round(v * self.maxv / 100.0))
+        except dbus.DBusException as e:
+            self.value_label.set_text("失败")
+            print("rg40xxv-brightness: SetBrightness failed: %s" % e,
+                  file=sys.stderr)
+
+    def refresh_theme(self):
+        """Re-apply the CSS if day/night changed while parked (A125)."""
+        self._theme, _ = build_css(CSS, self._css)
+
+    def refresh(self):
+        """A40② 唤醒时回读当前亮度 — 常驻期间 sysfs 可能已被改。"""
+        try:
+            curv = read_int("brightness")
+        except OSError:
+            return
+        pct = max(MIN_PCT, min(100, round(curv * 100.0 / self.maxv)))
+        self.scale.set_value(pct)   # 触发 value-changed 回写原值, 无害
+
+    def on_delete(self, *_a):
+        self.hide()                 # A40② close is a move, not a death
+        return True                 # 阻止销毁, 进程留驻待下一次唤醒
+
+    def on_key(self, _w, event):
+        key = event.keyval
+        if key == Gdk.KEY_Escape:
+            self.hide()             # A40② 同上: Esc=藏, 不退出
+            return True
+        return False
+
+
+def main():
+    # WM_CLASS = Rg40xxvBrightness (供 i3 规则/以后固化用), 必须早于任何窗口
+    Gdk.set_program_class("Rg40xxvBrightness")
+
+    resident = "--resident" in sys.argv[1:]   # A40② .xinitrc 预热形态
+
+    try:
+        maxv = read_int("max_brightness")
+        curv = read_int("brightness")
+    except OSError as e:
+        print("rg40xxv-brightness: 读背光失败: %s" % e, file=sys.stderr)
+        return 1
+
+    if not take_lock():
+        return 0                    # 已有常驻 (正常被 _maybe_wake 拦, 双保险)
+
+    app = Gtk.Application(application_id="org.rg40xxv.Brightness")
+    state = {"win": None}
+
+    def _present():
+        """A40② 唤醒/激活共用: 先显示 (唤醒主诉求), 数据回读与居中随后 ——
+        logind SetBrightness 往返不挡窗口出现。"""
+        win = state["win"]
+        if win is None:
+            return False
+        win.refresh_theme()          # A125: follow a day/night switch
+        win.show_all()
+        win.present()
+        win.refresh()
+        float_via_i3(WIN_TITLE)     # park 期间首建的居中可能没赶上, 补一次
+        return False
+
+    def on_activate(a):
+        # 单实例: 二次启动把已有窗口提到前面 (A40②: 首启即建窗待命)
+        if state["win"] is None:
+            state["win"] = BrightnessWindow(a, maxv, curv)
+            if not resident:
+                _present()          # 冷启照旧立刻显示; --resident 则 park
+        else:
+            _present()
+
+    def _poll_fifo():
+        """A40② FIFO 唤醒 (osk 族正统: timeout 驱动读, 非 GLib.unix_fd_add ——
+        该 API 未在 PyGObject 暴露)。100ms 粒度, 空转=每 100ms 一次 EAGAIN。"""
+        try:
+            while True:
+                data = os.read(ctl_fd, 256)
+                if not data:
+                    break            # 全写端关闭的 EOF; 新写者来仍可再读
+                if b"show" in data:
+                    GLib.idle_add(_present)
+        except BlockingIOError:
+            pass                     # 有写端但暂无数据
+        return True                  # SOURCE_CONTINUE
+
+    app.connect("activate", on_activate)
+    ctl_fd = fifo_setup()
+    GLib.timeout_add(100, _poll_fifo)   # 100ms 粒度: 平均唤醒延迟 ~50ms, 空转=10 次 EAGAIN/s
+    try:
+        app.run([sys.argv[0]])      # --resident 等只自己消费, 不下传 GApplication
+    finally:
+        # Do NOT unlink RESIDENT_LOCK: it is flocked, and unlinking a locked
+        # file lets the next instance create a new inode and run alongside
+        # this one.  The kernel releases the lock at exit; a stale pid in the
+        # file is harmless now that nobody trusts it.
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

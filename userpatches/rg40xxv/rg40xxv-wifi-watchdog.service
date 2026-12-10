@@ -1,0 +1,8 @@
+[Unit]
+Description=RG40XXV WiFi link watchdog (A33: rtw88 wedge self-heal)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rg40xxv-wifi-watchdog

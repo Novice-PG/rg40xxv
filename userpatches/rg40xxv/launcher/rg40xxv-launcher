@@ -1,0 +1,1550 @@
+#!/usr/bin/python3
+"""RG40XXV graphical launcher - prototype (A138).
+
+Card-carousel home in the style of the stock res3 mockup: dark background,
+large rounded cards with gradient selection, round action
+buttons, and a bottom A/B hint bar.  Browse consoles and their ROM list.
+
+Prototype scope: rendering + navigation only.  Launching RetroArch and the
+X->KMS handoff are wired in a later step.
+"""
+
+import json
+import os
+import subprocess
+import time
+import glob
+
+import gi
+gi.require_foreign("cairo")
+import cairo
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Gio, Pango, PangoCairo
+
+W, H = 640, 480
+ASSETS = os.environ.get("RG40XXV_LAUNCHER_ASSETS", "/usr/share/rg40xxv/launcher-assets")
+# ROM roots, scanned in order.  /mnt/roms is the fixed drop-in directory on
+# the internal card (writable); /mnt/sd2/Roms is the second SD slot mounted
+# read-only right after boot (stock ROM card).
+ROMROOTS = [os.environ.get("RG40XXV_ROMROOT", "/mnt/roms"),
+            "/mnt/sd2/ROMS", "/mnt/sd2/Roms"]
+
+BG_TOP = (0.043, 0.063, 0.118)
+BG_BOT = (0.075, 0.118, 0.216)
+TEXT = (0.94, 0.96, 1.0)
+DIM = (0.55, 0.61, 0.72)
+# Theme accent presets, selectable in Settings.  The chosen colour is also
+# written to ~/.local/share/rg40xxv/theme so rg40xxv-ra-append can colour
+# RetroArch's on-screen text to match.
+THEMES = [
+    ("冰蓝", (0.20, 0.78, 0.98)),
+    ("翠绿", (0.24, 0.86, 0.58)),
+    ("紫罗兰", (0.72, 0.48, 1.00)),
+    ("琥珀", (1.00, 0.66, 0.24)),
+    ("珊瑚", (1.00, 0.42, 0.46)),
+    ("青碧", (0.18, 0.86, 0.86)),
+]
+ACCENT = THEMES[0][1]
+
+HOME = [
+    # label, action, icon index in theme6, gradient start, gradient end
+    ("游戏",       "games",   0, (0.51, 0.30, 0.93), (0.24, 0.83, 0.83)),
+    ("RetroArch",  "retroarch", 1, (0.10, 0.42, 0.86), (0.20, 0.80, 0.95)),
+    ("收藏",       "fav",     "star.png", (0.95, 0.35, 0.55), (0.98, 0.62, 0.38)),
+    ("历史",       "history", 4, (0.30, 0.36, 0.95), (0.55, 0.35, 0.92)),
+    ("应用",       "apps",    6, (0.18, 0.72, 0.55), (0.30, 0.86, 0.72)),
+]
+
+# Canonical platform presentation.  The list shown at runtime is derived
+# from the directories that actually exist under ROMROOTS, so dropping a new
+# platform folder in /mnt/roms is enough to make it appear.
+PLAT_DEFS = [
+    ("FC", "FC", "fc"), ("SFC", "SFC", "sfc"), ("MD", "MD", "md"),
+    ("GB", "GB", "gb"), ("GBC", "GBC", "gbc"), ("GBA", "GBA", "gba"),
+    ("PS", "PS", "ps"), ("PSP", "PSP", "psp"), ("NDS", "NDS", "nds"),
+    ("N64", "N64", "n64"), ("街机", "FBNEO", "fbn"), ("MAME", "MAME", "mame"),
+    ("NEOGEO", "NEOGEO", "neogeo"), ("CPS1", "CPS1", "cps1"),
+    ("CPS2", "CPS2", "cps2"), ("CPS3", "CPS3", "cps3"),
+    ("PCE", "PCE", "pce"), ("PCECD", "PCECD", "pcecd"),
+    ("DC", "DREAMCAST", "dc"), ("NAOMI", "NAOMI", "naomi"),
+    ("ATOMISWAVE", "ATOMISWAVE", "atomiswave"), ("SATURN", "SATURN", "ss"),
+    ("MSX", "MSX", "msx"), ("WS", "WS", "wsc"), ("GG", "GG", "gg"),
+    ("SMS", "SMS", "sms"), ("32X", "SEGA32X", "sega32x"),
+    ("A2600", "A2600", "a26"), ("A7800", "A7800", "a78"),
+    ("A800", "A800", "a800"), ("ATARIST", "ATARIST", "atarist"),
+    ("AMIGA", "AMIGA", "amiga"), ("C64", "C64", "c64"), ("DOS", "DOS", "dos"),
+    ("LYNX", "LYNX", "lynx"), ("VB", "VB", "vb"), ("VIC20", "VIC20", "vic20"),
+    ("GW", "GW", "gw"), ("NGP", "NGP", "ngpc"), ("NEOCD", "NEOCD", "neocd"),
+    ("PICO", "PICO", "pico"), ("SCUMMVM", "SCUMMVM", "scummvm"),
+    ("OPENBOR", "OPENBOR", "openbor"), ("VARCADE", "VARCADE", "varcade"),
+    ("FDS", "FDS", "fds"), ("JAVA", "JAVA", "java"), ("PORTS", "PORTS", "ports"),
+    ("MDCD", "MDCD", "md"), ("HBMAME", "HBMAME", "mame"),
+    ("PGM2", "PGM2", "fbn"), ("POKE", "POKE", "pico"),
+    ("EASYRPG", "EASYRPG", "default"), ("A5200", "A5200", "a800"),
+]
+
+# ROM directory -> default libretro core.
+CORE_BY_DIR = {
+    "FC": "fceumm_libretro.so", "FDS": "fceumm_libretro.so",
+    "SFC": "snes9x_libretro.so",
+    "MD": "genesis_plus_gx_libretro.so", "SEGA32X": "picodrive_libretro.so",
+    "GB": "gambatte_libretro.so", "GBC": "gambatte_libretro.so",
+    "GBA": "mgba_libretro.so",
+    "PS": "pcsx_rearmed_libretro.so", "PSP": "ppsspp_libretro.so",
+    "NDS": "melonds_libretro.so", "N64": "mupen64plus_next_libretro.so",
+    "FBNEO": "fbneo_libretro.so", "VARCADE": "fbneo_libretro.so",
+    "NEOGEO": "fbneo_libretro.so",
+    # The image ships fbneo (not the split fbalpha2012 cps cores); fbneo
+    # runs CPS1/2/3, Neo Geo and the arcade sets from one binary.
+    "CPS1": "fbneo_libretro.so",
+    "CPS2": "fbneo_libretro.so",
+    "CPS3": "fbneo_libretro.so",
+    "MAME": "mame2010_libretro.so", "HBMAME": "mame2010_libretro.so",
+    "PGM2": "mame2010_libretro.so",
+    "PCE": "mednafen_pce_fast_libretro.so",
+    "PCECD": "mednafen_pce_fast_libretro.so",
+    "DREAMCAST": "flycast_libretro.so", "NAOMI": "flycast_libretro.so",
+    "ATOMISWAVE": "flycast_libretro.so", "SATURN": "yabasanshiro_libretro.so",
+    "MSX": "bluemsx_libretro.so", "WS": "mednafen_wswan_libretro.so",
+    # gearsystem/picodrive are not installed; genesis_plus_gx covers
+    # Master System, Game Gear and Sega CD (MDCD) in one core.
+    "GG": "genesis_plus_gx_libretro.so",
+    "SMS": "genesis_plus_gx_libretro.so",
+    "MDCD": "genesis_plus_gx_libretro.so",
+    "A2600": "stella_libretro.so", "A7800": "prosystem_libretro.so",
+    "A800": "atari800_libretro.so", "A5200": "atari800_libretro.so",
+    "ATARIST": "hatari_libretro.so",
+    "AMIGA": "puae_libretro.so", "C64": "vice_x64_libretro.so",
+    "VIC20": "vice_xvic_libretro.so",
+    "DOS": "dosbox_pure_libretro.so", "LYNX": "handy_libretro.so",
+    "VB": "mednafen_vb_libretro.so", "GW": "gw_libretro.so",
+    "NGP": "mednafen_ngp_libretro.so", "NEOCD": "neocd_libretro.so",
+    "PICO": "retro8_libretro.so", "POKE": "pokemini_libretro.so",
+    "SCUMMVM": "scummvm_libretro.so", "EASYRPG": "easyrpg_libretro.so",
+}
+CORE_DIR = "/usr/lib/aarch64-linux-gnu/libretro"
+LAUNCH_REQ = "/tmp/rg40xxv-launch.req"
+
+
+def write_launch_req(*lines):
+    """Write the session request atomically.
+
+    /tmp files can be left behind by an earlier run (or by root during
+    debugging) with root ownership; opening such a file as the user fails
+    with EACCES and the launcher looks dead.  Unlinking first sidesteps the
+    stale-file case, and the temp+rename keeps the session from ever reading
+    a half-written request.
+    """
+    try:
+        os.unlink(LAUNCH_REQ)
+    except OSError:
+        pass
+    tmp = LAUNCH_REQ + ".new"
+    try:
+        with open(tmp, "w") as fh:
+            for line in lines:
+                fh.write(line.rstrip("\n") + "\n")
+        os.replace(tmp, LAUNCH_REQ)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+INDEX_CACHE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                           "rg40xxv-launcher-index.json")
+STATE_FILE = os.path.expanduser("~/.local/share/rg40xxv/launcher.json")
+APPS = [
+    ("文件管理", "files"),
+    ("PPSSPP (PSP)", "ppsspp"),
+    ("设置 (亮度/音量/颜色)", "settings"),
+    ("桌面模式 (i3)", "desktop"),
+    ("重启", "reboot"),
+    ("关机", "poweroff"),
+]
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+        if not isinstance(d, dict):
+            raise ValueError
+        favs = []
+        for e in d.get("favorites", []):
+            if isinstance(e, str) and "\t" in e:
+                p, n = e.split("\t", 1)
+                favs.append({"p": p, "n": n})
+            elif isinstance(e, dict) and e.get("p") and e.get("n"):
+                favs.append({"p": e["p"], "n": e["n"]})
+        d["favorites"] = favs
+        d.setdefault("history", [])
+        d.setdefault("show_battery_pct", True)
+        d.setdefault("show_cpu", False)
+        d.setdefault("show_fps", False)
+        d.setdefault("theme", 0)
+        return d
+    except Exception:
+        return {"favorites": [], "history": [],
+                "show_battery_pct": True, "show_cpu": False,
+                "show_fps": False, "theme": 0}
+
+
+def save_state(d):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def lerp(a, b, t):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+THEME_FILE = os.path.join(os.path.dirname(STATE_FILE), "theme")
+
+
+def apply_theme(idx):
+    """Set the module-wide accent and persist it for RetroArch."""
+    global ACCENT
+    try:
+        idx = int(idx) % len(THEMES)
+    except (TypeError, ValueError):
+        idx = 0
+    ACCENT = THEMES[idx][1]
+    try:
+        os.makedirs(os.path.dirname(THEME_FILE), exist_ok=True)
+        with open(THEME_FILE, "w", encoding="utf-8") as fh:
+            fh.write("%.6f %.6f %.6f\n" % ACCENT)
+    except OSError:
+        pass
+
+
+class Launcher(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="RG40XXV Launcher")
+        # Native screen size (the panel is 640x480; HDMI is 1080p).  The UI
+        # is laid out on a 640x480 canvas and scaled 2x for tall screens,
+        # then centred, which matches the rest of the desktop's ui-scale.
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() if disp else None
+        if mon is None and disp is not None and disp.get_n_monitors() > 0:
+            mon = disp.get_monitor(0)
+        if mon is not None:
+            geo = mon.get_geometry()
+            self.SW, self.SH = geo.width, geo.height
+        else:
+            self.SW, self.SH = W, H
+        self.S = 2 if self.SH >= 720 else 1
+        self.set_default_size(self.SW, self.SH)
+        self.set_size_request(self.SW, self.SH)
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_app_paintable(True)
+        self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", self.on_key)
+        self.set_can_focus(True)
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_size_request(self.SW, self.SH)
+        self.area.connect("draw", self.on_draw)
+        self.add(self.area)
+
+        self.screen = "home"
+        self.sel = 0
+        self.psel = 0
+        self.gsel = 0
+        self.plat = None
+        self.platforms = self.scan_platforms()
+        self.games = []
+        self.surface_cache = {}
+        self.icon_cache = {}
+        self.state = load_state()
+        apply_theme(self.state.get("theme", 0))
+        self.confirm = None
+        self.hsel = 0
+        self.fsel = 0
+        self.asel = 0
+        self.ssel = 0
+        self.focus = "cards"
+        self.bsel = 0
+        self.search_letter = 0
+        self.search_results = []
+        self.ssearch = 0
+        self.index = None
+        self.toast = ""
+        self.bright = 0
+        self.vol = 0
+        self._settings_loaded = False
+        # Volume OSD fed by the root volume-key daemon via
+        # /run/rg40xxv-volume.json (and by the settings page directly).
+        self.osd_active = False
+        self.osd_pct = 0.0
+        self.osd_target = 0
+        self.osd_muted = False
+        self.osd_start = 0.0
+        self.osd_until = 0.0
+        self.osd_seq = None
+        self._volume_baseline()
+        self.cpu_pct = 0
+        self._cpu_prev = None
+
+        self.show_all()
+        # No window manager runs in the launcher session, so EWMH fullscreen()
+        # is ignored (and can leave the window at its 10x10 minimum).  The
+        # panel is a fixed 640x480; place the undecorated window there.
+        self.move(0, 0)
+        self.resize(self.SW, self.SH)
+        GLib.timeout_add_seconds(20, self.tick)
+        GLib.timeout_add(400, self.poll_volume_osd)
+        GLib.timeout_add_seconds(2, self.poll_cpu)
+        # React to the volume daemon's state file immediately instead of
+        # waiting for the next poll tick (the OSD felt laggy).
+        self._vol_mon = None
+        try:
+            rt = os.environ.get("XDG_RUNTIME_DIR") or "/run"
+            if os.path.isdir(rt):
+                self._vol_mon = Gio.File.new_for_path(rt).monitor_directory(
+                    Gio.FileMonitorFlags.NONE, None)
+                self._vol_mon.connect("changed",
+                                      self._on_volume_file_changed)
+        except Exception:
+            self._vol_mon = None
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            screen.connect("size-changed", self.on_screen_changed)
+        GLib.timeout_add(800, self.on_screen_changed, None)
+
+    def grab_keyboard(self):
+        try:
+            win = self.get_window()
+            if win is not None:
+                seat = Gdk.Display.get_default().get_default_seat()
+                seat.grab(win, Gdk.SeatCapabilities.KEYBOARD, False,
+                          None, None, None)
+        except Exception:
+            pass
+        return False
+
+    # ------------------------------------------------------------- assets --
+    def img(self, path, w, h):
+        key = (path, w, h)
+        if key in self.icon_cache:
+            return self.icon_cache[key]
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, True)
+            surf = Gdk.cairo_surface_create_from_pixbuf(pb, 0, None)
+        except Exception:
+            surf = None
+        self.icon_cache[key] = surf
+        return surf
+
+    def draw_img(self, cr, surf, x, y, w, h, alpha=1.0):
+        if not surf:
+            return
+        cr.save()
+        cr.translate(x, y)
+        cr.rectangle(0, 0, w, h)
+        cr.clip()
+        cr.scale(w / surf.get_width(), h / surf.get_height())
+        cr.set_source_surface(surf, 0, 0)
+        if alpha < 1.0:
+            cr.paint_with_alpha(alpha)
+        else:
+            cr.paint()
+        cr.restore()
+
+    # ------------------------------------------------------------ helpers --
+    def rr(self, cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -1.5708, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+        cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+        cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+        cr.close_path()
+
+    def rr_bottom(self, cr, x, y, w, h, r):
+        """Rounded bottom corners, square top corners."""
+        cr.new_sub_path()
+        cr.move_to(x, y)
+        cr.line_to(x + w, y)
+        cr.line_to(x + w, y + h - r)
+        cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+        cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+        cr.line_to(x, y)
+        cr.close_path()
+
+    def text(self, cr, x, y, s, size, color, bold=False, align="left", width=None):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_text(s, -1)
+        desc = Pango.FontDescription("Noto Sans CJK SC")
+        desc.set_absolute_size(size * Pango.SCALE)
+        if bold:
+            desc.set_weight(Pango.Weight.BOLD)
+        layout.set_font_description(desc)
+        if width:
+            layout.set_width(int(width * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+        pw, ph = layout.get_pixel_size()
+        if align == "center":
+            x -= pw / 2
+        elif align == "right":
+            x -= pw
+        cr.move_to(x, y)
+        if len(color) == 4:
+            cr.set_source_rgba(*color)
+        else:
+            cr.set_source_rgb(*color)
+        PangoCairo.show_layout(cr, layout)
+        return pw, ph
+
+    def text_vcenter(self, cr, x, cy, s, size, color, bold=False, align="left",
+                     width=None):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_text(s, -1)
+        desc = Pango.FontDescription("Noto Sans CJK SC")
+        desc.set_absolute_size(size * Pango.SCALE)
+        if bold:
+            desc.set_weight(Pango.Weight.BOLD)
+        layout.set_font_description(desc)
+        pw, ph = layout.get_pixel_size()
+        return self.text(cr, x, cy - ph / 2.0, s, size, color, bold=bold,
+                         align=align, width=width)
+
+    def battery_state(self):
+        cap, status = 100, ""
+        try:
+            with open("/sys/class/power_supply/battery/capacity") as fh:
+                cap = int(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        try:
+            with open("/sys/class/power_supply/battery/status") as fh:
+                status = fh.read().strip()
+        except OSError:
+            pass
+        return cap, status
+
+    def tick(self):
+        self.queue_draw()
+        return True
+
+    def on_screen_changed(self, _screen, _old=None):
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() if disp else None
+        if mon is None and disp is not None and disp.get_n_monitors() > 0:
+            mon = disp.get_monitor(0)
+        if mon is None:
+            return False
+        geo = mon.get_geometry()
+        sw, sh = geo.width, geo.height
+        s = 2 if sh >= 720 else 1
+        if (sw, sh, s) != (self.SW, self.SH, self.S):
+            self.SW, self.SH, self.S = sw, sh, s
+            self.resize(sw, sh)
+            self.queue_draw()
+        return False
+
+    # -------------------------------------------------------------- paint --
+    def on_draw(self, widget, cr):
+        # Fill the whole native screen with the background first.
+        g = cairo.LinearGradient(0, 0, 0, self.SH)
+        g.add_color_stop_rgb(0, *BG_TOP)
+        g.add_color_stop_rgb(1, *BG_BOT)
+        cr.set_source(g)
+        cr.paint()
+
+        # Draw the 640x480 layout scaled and centred.
+        s = self.S
+        cr.save()
+        cr.translate((self.SW - W * s) / 2.0, (self.SH - H * s) / 2.0)
+        cr.scale(s, s)
+        # soft glow
+        rg = cairo.RadialGradient(W * 0.5, H * 0.15, 10,
+                                             W * 0.5, H * 0.15, 380)
+        rg.add_color_stop_rgba(0, 0.18, 0.35, 0.75, 0.20)
+        rg.add_color_stop_rgba(1, 0.0, 0.0, 0.0, 0.0)
+        cr.set_source(rg)
+        cr.paint()
+
+        self.draw_status(cr)
+        if self.screen == "home":
+            self.draw_home(cr)
+        elif self.screen == "platforms":
+            self.draw_platforms(cr)
+        elif self.screen == "games":
+            self.draw_games(cr)
+        elif self.screen == "history":
+            self.draw_list(cr, "历史", self.state.get("history", []), self.hsel)
+        elif self.screen == "favorites":
+            self.draw_list(cr, "收藏", self.state.get("favorites", []), self.fsel)
+        elif self.screen == "apps":
+            self.draw_apps(cr)
+        elif self.screen == "settings":
+            self.draw_settings(cr)
+        elif self.screen == "search":
+            self.draw_search(cr)
+        elif self.screen == "confirm":
+            if getattr(self, "confirm_back", "apps") == "home":
+                self.draw_home(cr)
+            else:
+                self.draw_apps(cr)
+            self.draw_confirm(cr)
+        if self.toast:
+            # The settings page uses the strip above the bottom bar for its
+            # hint text, so show the toast under the header there instead of
+            # drawing both on top of each other.
+            ty = 40 if self.screen == "settings" else H - 70
+            self.text(cr, W / 2, ty, self.toast, 14, ACCENT, align="center")
+        if self.osd_active:
+            self.draw_volume_osd(cr)
+        self.draw_bottom(cr)
+        cr.restore()
+        return False
+
+    def draw_status(self, cr):
+        if self.screen == "home":
+            self.text(cr, 18, 12, "RG40XXV", 15, TEXT, bold=True)
+
+        cy = 19.0
+
+        # Battery: real capacity, fill proportional, percentage left of it.
+        cap, status = self.battery_state()
+        bx, by, bw, bh = W - 30, 13, 20, 12
+        cr.set_line_width(1.4)
+        cr.set_source_rgb(*DIM)
+        self.rr(cr, bx, by, bw, bh, 2.5)
+        cr.stroke()
+        cr.rectangle(bx + bw, by + 4, 2.5, 4)
+        cr.fill()
+        fill = max(0, min(bw - 4, int(round((bw - 4) * cap / 100.0))))
+        if fill > 0:
+            col = (0.95, 0.35, 0.30) if cap <= 15 else ACCENT
+            cr.set_source_rgb(*col)
+            cr.rectangle(bx + 2, by + 2, fill, bh - 4)
+            cr.fill()
+        # Lay the right-hand items out from the battery leftwards so that
+        # disabling the percentage / CPU readout closes the gap instead of
+        # leaving an empty slot.
+        anchor = bx - 8
+        if self.state.get("show_battery_pct", True):
+            self.text_vcenter(cr, anchor, cy, "%d%%" % cap, 13, DIM,
+                              align="right")
+            anchor -= 42
+        self.text_vcenter(cr, anchor, cy, time.strftime("%H:%M"), 14, DIM,
+                          align="right")
+        anchor -= 50
+        if self.state.get("show_cpu", False):
+            self.text_vcenter(cr, anchor, cy, "CPU %d%%" % self.cpu_pct,
+                              13, DIM, align="right")
+
+    def draw_home(self, cr):
+        n = len(HOME)
+        cw, ch, gap = 108, 158, 12
+        total = n * cw + (n - 1) * gap
+        x0 = (W - total) / 2
+        y = 118
+        for i, (label, action, icon, g0, g1) in enumerate(HOME):
+            x = x0 + i * (cw + gap)
+            sel = i == self.sel
+            h = ch
+            if sel:
+                # Clip the gradient and the label plate to the card's own
+                # rounded path.  Drawing two separately anti-aliased rounded
+                # rects left a thin bright arc along the bottom corners
+                # (the gradient showed through the seam).
+                cr.save()
+                self.rr(cr, x, y, cw, h, 14)
+                cr.clip()
+                pat = cairo.LinearGradient(x, y, x + cw, y + h)
+                pat.add_color_stop_rgb(0, *g0)
+                pat.add_color_stop_rgb(1, *g1)
+                # Stop the gradient at the label plate.  If it reaches the
+                # card's bottom corner, the plate's anti-aliased edge blends
+                # with the bright gradient and leaves a blue hairline arc.
+                cr.rectangle(x, y, cw, h - 38)
+                cr.set_source(pat)
+                cr.fill()
+                cr.restore()
+                # Opaque plate, drawn over the page background at the
+                # bottom corners instead of over the gradient.  The user
+                # wants the top two corners square.
+                self.rr_bottom(cr, x, y + h - 38, cw, 38, 14)
+                cr.set_source_rgb(0.035, 0.055, 0.10)
+                cr.fill()
+                self.text(cr, x + 12, y + h - 29, label, 15, TEXT, bold=True)
+            else:
+                self.rr(cr, x, y, cw, h, 14)
+                cr.set_source_rgba(0.10, 0.16, 0.28, 0.72)
+                cr.fill()
+                self.text(cr, x + 12, y + h - 29, label, 14, DIM)
+            iconfile = icon if isinstance(icon, str) else "%d.png" % icon
+            iconpath = os.path.join(ASSETS, "home", iconfile)
+            surf = self.img(iconpath, 76, 76)
+            self.draw_img(cr, surf, x + (cw - 76) / 2, y + 22, 76, 76,
+                          1.0 if sel else 0.45)
+
+
+    def scan_platforms(self):
+        seen = set()
+        for root in ROMROOTS:
+            if os.path.isdir(root):
+                for name in os.listdir(root):
+                    if os.path.isdir(os.path.join(root, name)):
+                        seen.add(name)
+
+        # Only offer a platform we can actually start: either a standalone
+        # path (PSP) or a libretro core that is really installed.  The stock
+        # card ships folders whose cores the image does not carry (SATURN,
+        # ATARIST, OPENBOR, JAVA, PORTS...); showing them left dead entries
+        # where A did nothing.
+        def runnable(d):
+            if d == "PSP":
+                return True
+            core = CORE_BY_DIR.get(d)
+            return bool(core) and os.path.isfile(os.path.join(CORE_DIR, core))
+
+        ordered = []
+        defined = set()
+        for label, d, icon in PLAT_DEFS:
+            defined.add(d)
+            if d in seen and runnable(d):
+                ordered.append((label, d, icon))
+        for d in sorted(seen - defined):
+            if runnable(d):
+                ordered.append((d, d, "default"))
+        if not ordered:
+            ordered = [(label, d, icon) for label, d, icon in PLAT_DEFS
+                       if runnable(d)]
+        return ordered
+
+    def plat_label(self, d):
+        for label, pd, _ in self.platforms:
+            if pd == d:
+                return label
+        return d
+
+    def plat_icon(self, d):
+        for label, pd, icon in PLAT_DEFS:
+            if pd == d:
+                return icon
+        return "default"
+
+    def draw_platforms(self, cr):
+        self.text(cr, 18, 12, "游戏", 17, TEXT, bold=True)
+        cols, rows = 4, 3
+        per = cols * rows
+        tw, th, gx, gy = 143, 108, 10, 8
+        x0 = (W - (cols * tw + (cols - 1) * gx)) / 2
+        y0 = 48
+        top = (self.psel // per) * per
+        for slot, idx in enumerate(range(top, min(len(self.platforms), top + per))):
+            label, d, icon = self.platforms[idx]
+            r, c = divmod(slot, cols)
+            x = x0 + c * (tw + gx)
+            y = y0 + r * (th + gy)
+            sel = idx == self.psel
+            self.rr(cr, x, y, tw, th, 12)
+            cr.set_source_rgba(ACCENT[0], ACCENT[1], ACCENT[2], 0.42) if sel \
+                else cr.set_source_rgba(0.09, 0.14, 0.25, 0.75)
+            cr.fill()
+            if sel:
+                cr.set_line_width(1.6)
+                cr.set_source_rgb(*ACCENT)
+                self.rr(cr, x + 1, y + 1, tw - 2, th - 2, 11)
+                cr.stroke()
+            surf = self.img(os.path.join(ASSETS, "consoles", icon + ".png"),
+                            56, 62)
+            self.draw_img(cr, surf, x + (tw - 56) / 2, y + 12, 56, 62,
+                          1.0 if sel else 0.6)
+            self.text(cr, x + tw / 2, y + th - 24, label, 13,
+                      TEXT if sel else DIM, bold=sel, align="center")
+        pages = (len(self.platforms) + per - 1) // per
+        if pages > 1:
+            cur = self.psel // per
+            # The old top-right position sat exactly under the battery
+            # icon ("1/5" overlapped it).  Use the free footer strip.
+            self.text(cr, W / 2, H - 66, "%d / %d" % (cur + 1, pages), 13,
+                      DIM, align="center")
+
+    def load_games(self):
+        dirname = self.plat
+        files = []
+        seen = set()
+        for root in ROMROOTS:
+            pdir = os.path.join(root, dirname)
+            if not os.path.isdir(pdir):
+                continue
+            for f in sorted(os.listdir(pdir)):
+                p = os.path.join(pdir, f)
+                if os.path.isfile(p) and not f.startswith("."):
+                    name = os.path.splitext(f)[0]
+                    if name not in seen:
+                        seen.add(name)
+                        files.append(name)
+        if not files:
+            files = ["（%s 下没有 %s 的 ROM）" % (" / ".join(ROMROOTS), dirname)]
+        return files
+
+    def resolve_rom(self, plat, name):
+        dirname = plat
+        for root in ROMROOTS:
+            pdir = os.path.join(root, dirname)
+            if not os.path.isdir(pdir):
+                continue
+            for f in os.listdir(pdir):
+                if os.path.splitext(f)[0] == name:
+                    return os.path.join(pdir, f)
+        return None
+
+    def fav_key(self, plat, name):
+        return plat + "\t" + name
+
+    def is_favorite(self, plat, name):
+        return any(e.get("p") == plat and e.get("n") == name
+                   for e in self.state.get("favorites", []))
+
+    def toggle_favorite(self, plat, name):
+        favs = self.state.setdefault("favorites", [])
+        for e in list(favs):
+            if e.get("p") == plat and e.get("n") == name:
+                favs.remove(e)
+                save_state(self.state)
+                return
+        favs.insert(0, {"p": plat, "n": name})
+        save_state(self.state)
+
+    def record_history(self, plat, name):
+        hist = self.state.setdefault("history", [])
+        hist[:] = [e for e in hist if not (e.get("p") == plat and e.get("n") == name)]
+        hist.insert(0, {"p": plat, "n": name})
+        del hist[40:]
+        save_state(self.state)
+
+    def launch_game(self, plat, name):
+        rom = self.resolve_rom(plat, name)
+        if not rom:
+            return
+        self.record_history(plat, name)
+        if plat == "PSP":
+            # PSP always goes through the standalone GLES-capable UI.  The
+            # ppsspp_libretro.so shipped in the image is a *desktop GL*
+            # build (libOpenGL/libGLX) and cannot create a context on the
+            # KMS/EGL RetroArch frontend, so the core simply fails to start.
+            # The session launches PPSSPP with this ISO directly.
+            try:
+                write_launch_req("ppsspp", "", rom)
+            except OSError:
+                return
+            Gtk.main_quit()
+            return
+        core = CORE_BY_DIR.get(plat)
+        if not core:
+            return
+        try:
+            write_launch_req("game", os.path.join(CORE_DIR, core), rom)
+        except OSError:
+            return
+        Gtk.main_quit()
+
+    def draw_list(self, cr, title, entries, sel):
+        self.text(cr, 18, 12, title, 17, TEXT, bold=True)
+        if not entries:
+            self.text(cr, 24, 120, "（还没有记录）", 15, DIM)
+            return
+        rows = 9
+        top = max(0, min(sel - rows // 2, max(0, len(entries) - rows)))
+        y = 54
+        for i in range(top, min(len(entries), top + rows)):
+            e = entries[i]
+            label = "%s · %s" % (self.plat_label(e.get("p", "")), e.get("n", ""))
+            cur = i == sel
+            if cur:
+                self.rr(cr, 10, y - 3, W - 20, 36, 8)
+                cr.set_source_rgba(0.16, 0.42, 0.72, 0.80)
+                cr.fill()
+            self.text(cr, 22, y + 6, label, 15,
+                      TEXT if cur else (0.78, 0.82, 0.90), bold=cur,
+                      width=W - 60)
+            y += 40
+
+    def draw_apps(self, cr):
+        self.text(cr, 18, 12, "应用", 17, TEXT, bold=True)
+        y = 70
+        for i, (label, _) in enumerate(APPS):
+            sel = i == self.asel
+            if sel:
+                self.rr(cr, 10, y - 6, W - 20, 44, 10)
+                cr.set_source_rgba(ACCENT[0], ACCENT[1], ACCENT[2], 0.32)
+                cr.fill()
+            self.text(cr, 28, y + 6, label, 18,
+                      TEXT if sel else (0.78, 0.82, 0.90), bold=sel)
+            y += 54
+
+    def load_settings(self):
+        self.bright = self.get_brightness()
+        self.vol = self.get_volume()
+        self._settings_loaded = True
+
+    def get_brightness(self):
+        try:
+            with open("/sys/class/backlight/backlight/max_brightness") as fh:
+                mx = int(fh.read().strip())
+            with open("/sys/class/backlight/backlight/brightness") as fh:
+                cur = int(fh.read().strip())
+            return int(round(cur * 100.0 / mx)) if mx else 100
+        except (OSError, ValueError):
+            return 100
+
+    def set_brightness(self, pct):
+        try:
+            with open("/sys/class/backlight/backlight/max_brightness") as fh:
+                mx = int(fh.read().strip())
+            import dbus
+            bus = dbus.SystemBus()
+            obj = bus.get_object("org.freedesktop.login1",
+                                 "/org/freedesktop/login1/session/auto")
+            obj.SetBrightness("backlight", "backlight",
+                              int(round(pct * mx / 100.0)),
+                              dbus_interface="org.freedesktop.login1.Session")
+        except Exception:
+            pass
+
+    def get_volume(self):
+        try:
+            out = subprocess.check_output(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+                stderr=subprocess.DEVNULL, timeout=2).decode()
+            return int(round(float(out.split()[1]) * 100))
+        except Exception:
+            return 100
+
+    def set_volume(self, pct):
+        try:
+            subprocess.call(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
+                             "%.2f" % (pct / 100.0)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=2)
+        except Exception:
+            pass
+
+    def settings_rows(self):
+        return [
+            ("屏幕亮度", "slider", self.bright),
+            ("音量", "slider", self.vol),
+            ("电池百分比", "toggle",
+             bool(self.state.get("show_battery_pct", True))),
+            ("CPU 使用率", "toggle", bool(self.state.get("show_cpu", False))),
+            ("游戏帧率", "toggle", bool(self.state.get("show_fps", False))),
+            ("主题颜色", "theme", int(self.state.get("theme", 0))),
+        ]
+
+    def toggle_setting(self, idx):
+        keys = {2: "show_battery_pct", 3: "show_cpu", 4: "show_fps"}
+        key = keys.get(idx)
+        if not key:
+            return
+        self.state[key] = not bool(self.state.get(key, False))
+        save_state(self.state)
+        if key == "show_fps":
+            self.toast = "帧率显示：%s" % ("开" if self.state[key] else "关")
+        self.queue_draw()
+
+    def open_files(self):
+        env = dict(os.environ)
+        if getattr(self, "S", 1) == 2:
+            # Match the desktop's 2x GTK scale on a 1080p display.
+            env["GDK_SCALE"] = "2"
+            env["GDK_DPI_SCALE"] = "1"
+        try:
+            self._fm = subprocess.Popen(
+                ["pcmanfm", os.path.expanduser("~")], env=env)
+        except OSError:
+            self.toast = "无法启动文件管理器"
+            return
+        GLib.timeout_add(500, self._fit_files)
+        GLib.timeout_add(700, self._poll_files)
+
+    def _fit_files(self, tries=0):
+        # There is no window manager, so size the file window ourselves.
+        # WM_CLASS is "pcmanfm"/"Pcmanfm"; the window may need a moment to
+        # be mapped, so retry a few times before giving up.
+        try:
+            out = subprocess.check_output(
+                ["xdotool", "search", "--onlyvisible", "--classname",
+                 "pcmanfm"], timeout=2).decode().split()
+            if out:
+                wid = out[-1]
+                subprocess.call(["xdotool", "windowsize", wid,
+                                 str(self.SW), str(self.SH)], timeout=2)
+                subprocess.call(["xdotool", "windowmove", wid, "0", "0"],
+                                timeout=2)
+                return False
+        except Exception:
+            pass
+        fm = getattr(self, "_fm", None)
+        if tries < 8 and fm is not None and fm.poll() is None:
+            GLib.timeout_add(400, lambda: self._fit_files(tries + 1))
+        return False
+
+    def _poll_files(self):
+        fm = getattr(self, "_fm", None)
+        if fm is not None and fm.poll() is None:
+            return True
+        self._fm = None
+        try:
+            self.get_window().focus(Gdk.CURRENT_TIME)
+        except Exception:
+            pass
+        self.area.grab_focus()
+        self.queue_draw()
+        return False
+
+    def cycle_theme(self, delta):
+        n = len(THEMES)
+        idx = (int(self.state.get("theme", 0)) + delta) % n
+        self.state["theme"] = idx
+        apply_theme(idx)
+        save_state(self.state)
+        self.toast = "主题颜色：%s" % THEMES[idx][0]
+        self.queue_draw()
+
+    def draw_settings(self, cr):
+        self.text(cr, 18, 12, "设置", 17, TEXT, bold=True)
+        rows = self.settings_rows()
+        y = 64
+        for i, (label, kind, val) in enumerate(rows):
+            sel = i == self.ssel
+            if sel:
+                self.rr(cr, 10, y - 8, W - 20, 48, 10)
+                cr.set_source_rgba(ACCENT[0], ACCENT[1], ACCENT[2], 0.28)
+                cr.fill()
+            self.text(cr, 24, y + 3, label, 16,
+                      TEXT if sel else (0.78, 0.82, 0.90), bold=sel)
+            if kind == "slider":
+                self.text(cr, W - 24, y + 3, "%d%%" % val, 15, DIM,
+                          align="right")
+                bx, by, bw = 200, y + 7, W - 330
+                self.rr(cr, bx, by, bw, 8, 4)
+                cr.set_source_rgba(0.20, 0.26, 0.38, 0.9)
+                cr.fill()
+                self.rr(cr, bx, by, max(1, bw * val / 100.0), 8, 4)
+                cr.set_source_rgb(*ACCENT)
+                cr.fill()
+            elif kind == "theme":
+                name, col = THEMES[val % len(THEMES)]
+                self.text(cr, W - 92, y + 3, name, 14, DIM, align="right")
+                self.rr(cr, W - 76, y + 4, 48, 22, 11)
+                cr.set_source_rgb(*col)
+                cr.fill()
+                cr.set_line_width(1.2)
+                cr.set_source_rgba(1, 1, 1, 0.55)
+                self.rr(cr, W - 76, y + 4, 48, 22, 11)
+                cr.stroke()
+            else:
+                tx, ty, tw, th = W - 96, y + 5, 52, 24
+                self.rr(cr, tx, ty, tw, th, 12)
+                cr.set_source_rgba(*(ACCENT if val else
+                                     (0.22, 0.28, 0.40)))
+                cr.fill()
+                kx = tx + tw - 12 if val else tx + 12
+                cr.arc(kx, ty + th / 2, 9, 0, 6.2832)
+                cr.set_source_rgb(0.96, 0.98, 1.0)
+                cr.fill()
+                self.text(cr, tx - 10, y + 7, "开" if val else "关", 13,
+                          DIM, align="right")
+            y += 58
+        self.text(cr, W / 2, H - 62, "← → 调节 / 切换    Ⓐ 切换", 13, DIM,
+                  align="center")
+
+    def draw_confirm(self, cr):
+        self.rr(cr, 120, 170, 400, 140, 16)
+        cr.set_source_rgba(0.05, 0.08, 0.15, 0.96)
+        cr.fill()
+        cr.set_line_width(1.5)
+        cr.set_source_rgb(*ACCENT)
+        self.rr(cr, 120, 170, 400, 140, 16)
+        cr.stroke()
+        action = "关机" if self.confirm == "poweroff" else "重启"
+        self.text(cr, W / 2, 200, "确认%s？" % action, 22, TEXT, bold=True,
+                  align="center")
+        self.text(cr, W / 2, 250, "Ⓐ 确认    Ⓑ 取消", 16, DIM, align="center")
+
+    def draw_games(self, cr):
+        plat = self.plat or ""
+        self.text(cr, 18, 12, self.plat_label(plat), 17, TEXT, bold=True)
+        icon = self.plat_icon(plat)
+        bg = os.path.join(ASSETS, "backs", icon + ".png")
+        if os.path.exists(bg):
+            surf = self.img(bg, W, H)
+            self.draw_img(cr, surf, 0, 0, W, H, 0.16)
+        if not hasattr(self, "_glist_loaded") or self._glist_loaded != plat:
+            self.games = self.load_games()
+            self._glist_loaded = plat
+            self.gsel = 0
+        rows = 9
+        top = max(0, min(self.gsel - rows // 2, max(0, len(self.games) - rows)))
+        y = 54
+        for i in range(top, min(len(self.games), top + rows)):
+            sel = i == self.gsel
+            if sel:
+                self.rr(cr, 10, y - 3, W - 20, 36, 8)
+                cr.set_source_rgba(0.16, 0.42, 0.72, 0.80)
+                cr.fill()
+            self.text(cr, 22, y + 6, self.games[i], 15,
+                      TEXT if sel else (0.78, 0.82, 0.90), bold=sel,
+                      width=W - 90)
+            if self.is_favorite(plat, self.games[i]):
+                self.text(cr, W - 26, y + 6, "★", 15, (1.0, 0.78, 0.30),
+                          align="right")
+            y += 40
+        if len(self.games) > rows:
+            frac = self.gsel / max(1, len(self.games) - 1)
+            cr.set_source_rgba(0.6, 0.7, 0.9, 0.5)
+            self.rr(cr, W - 7, 54, 3, 400 * rows / len(self.games), 1.5)
+            cr.fill()
+            cr.set_source_rgba(0.3, 0.9, 1.0, 0.9)
+            self.rr(cr, W - 8, 54 + (400 - 400 * rows / len(self.games)) * frac,
+                    5, 400 * rows / len(self.games), 2.5)
+            cr.fill()
+
+    def build_index(self):
+        if self.index is not None:
+            return
+        try:
+            with open(INDEX_CACHE, "r", encoding="utf-8") as fh:
+                self.index = [tuple(x) for x in json.load(fh)]
+            return
+        except Exception:
+            pass
+        idx = []
+        seen = set()
+        for root in ROMROOTS:
+            if not os.path.isdir(root):
+                continue
+            for plat in os.listdir(root):
+                pdir = os.path.join(root, plat)
+                if not os.path.isdir(pdir):
+                    continue
+                for f in sorted(os.listdir(pdir)):
+                    if f.startswith("."):
+                        continue
+                    if not os.path.isfile(os.path.join(pdir, f)):
+                        continue
+                    name = os.path.splitext(f)[0]
+                    key = (plat.lower(), name.lower())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    idx.append((plat, name))
+        idx.sort(key=lambda x: x[1].lower())
+        self.index = idx
+        try:
+            with open(INDEX_CACHE, "w", encoding="utf-8") as fh:
+                json.dump(self.index, fh, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def filter_search(self):
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#"
+        ch = letters[self.search_letter % len(letters)]
+        if ch == "#":
+            self.search_results = [e for e in (self.index or [])
+                                   if not e[1][:1].isalnum()]
+        else:
+            self.search_results = [e for e in (self.index or [])
+                                   if e[1][:1].upper() == ch]
+        self.ssearch = 0
+
+    def open_search(self):
+        self.search_letter = 0
+        self.search_results = []
+        self.building = self.index is None
+        self.screen = "search"
+        if self.building:
+            # The first scan of both cards takes a few seconds; paint the
+            # screen first, then build on an idle callback so the UI is not
+            # a frozen home screen while it happens.
+            GLib.idle_add(self._search_ready)
+        else:
+            self.filter_search()
+        self.queue_draw()
+
+    def _search_ready(self):
+        self.build_index()
+        self.filter_search()
+        self.building = False
+        self.queue_draw()
+        return False
+
+    def refresh_library(self):
+        self.platforms = self.scan_platforms()
+        self.index = None
+        try:
+            os.remove(INDEX_CACHE)
+        except OSError:
+            pass
+        self._glist_loaded = None
+        self.games = []
+        self.toast = "已刷新"
+
+    def button_action(self):
+        if self.bsel == 0:
+            self.open_search()
+        elif self.bsel == 1:
+            self.load_settings()
+            self.settings_back = "home"
+            self.screen = "settings"
+            self.ssel = 0
+        elif self.bsel == 2:
+            self.refresh_library()
+        elif self.bsel == 3:
+            self.confirm = "poweroff"
+            self.confirm_back = "home"
+            self.screen = "confirm"
+
+    def draw_search(self, cr):
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#"
+        ch = letters[self.search_letter % len(letters)]
+        self.text(cr, 18, 12, "搜索", 17, TEXT, bold=True)
+        self.text(cr, 18, 42, "字母 %s   ←→ 切换" % ch, 13, DIM)
+        if getattr(self, "building", False):
+            self.text(cr, 24, 100, "正在建立索引…", 15, DIM)
+            return
+        res = self.search_results
+        if not res:
+            self.text(cr, 24, 100, "没有匹配的游戏", 15, DIM)
+            return
+        rows = 8
+        top = max(0, min(self.ssearch - rows // 2, max(0, len(res) - rows)))
+        y = 72
+        for i in range(top, min(len(res), top + rows)):
+            plat, name = res[i]
+            sel = i == self.ssearch
+            if sel:
+                self.rr(cr, 10, y - 3, W - 20, 36, 8)
+                cr.set_source_rgba(0.16, 0.42, 0.72, 0.80)
+                cr.fill()
+            self.text(cr, 22, y + 6, "%s · %s" % (self.plat_label(plat), name),
+                      15, TEXT if sel else (0.78, 0.82, 0.90), bold=sel,
+                      width=W - 60)
+            y += 40
+        self.text(cr, W / 2, H - 64, "%d 个结果" % len(res), 12, DIM,
+                  align="center")
+
+    def _read_volume_state(self):
+        for base in (os.environ.get("XDG_RUNTIME_DIR"), "/run", "/tmp"):
+            if not base:
+                continue
+            try:
+                with open(os.path.join(base, "rg40xxv-volume.json"),
+                          "r") as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def _volume_baseline(self):
+        # If a state file already exists (daemon has run before this
+        # launcher started) remember it so starting the UI does not pop an
+        # OSD.  If the file does not exist yet, the first one that appears
+        # is a real key press and must be shown.
+        data = self._read_volume_state()
+        if data is None:
+            return
+        self.osd_seq = data.get("seq")
+        try:
+            self.osd_pct = float(int(data.get("pct", 100)))
+            self.osd_target = int(data.get("pct", 100))
+        except (TypeError, ValueError):
+            pass
+        self.osd_muted = bool(data.get("muted", False))
+
+    def _on_volume_file_changed(self, monitor, gfile, other, event):
+        if gfile is not None and gfile.get_basename() == "rg40xxv-volume.json":
+            self.poll_volume_osd()
+
+    def poll_cpu(self):
+        try:
+            with open("/proc/stat", "r") as fh:
+                fields = [int(x) for x in fh.readline().split()[1:]]
+        except (OSError, ValueError):
+            return True
+        idle = fields[3] + (fields[4] if len(fields) > 4 else 0)
+        total = sum(fields)
+        if self._cpu_prev is not None:
+            didle = idle - self._cpu_prev[0]
+            dtotal = total - self._cpu_prev[1]
+            if dtotal > 0:
+                self.cpu_pct = int(round(100.0 * (dtotal - didle) / dtotal))
+                if self.state.get("show_cpu"):
+                    self.queue_draw()
+        self._cpu_prev = (idle, total)
+        return True
+
+    def poll_volume_osd(self):
+        data = self._read_volume_state()
+        if data is None:
+            return True
+        seq = data.get("seq")
+        if seq == self.osd_seq:
+            return True
+        self.osd_seq = seq
+        try:
+            pct = int(data.get("pct", 100))
+        except (TypeError, ValueError):
+            pct = 100
+        self.show_volume_osd(pct, bool(data.get("muted", False)))
+        return True
+
+    def show_volume_osd(self, pct, muted):
+        now = time.monotonic()
+        if not self.osd_active:
+            self.osd_pct = float(self.osd_target)
+            self.osd_start = now
+            self.osd_active = True
+            GLib.timeout_add(33, self.osd_tick)
+        self.osd_target = max(0, min(100, int(pct)))
+        self.osd_muted = muted
+        self.osd_until = now + 1.0
+        self.queue_draw()
+
+    def osd_tick(self):
+        now = time.monotonic()
+        if now > self.osd_until + 0.22:
+            self.osd_active = False
+            self.queue_draw()
+            return False
+        diff = self.osd_target - self.osd_pct
+        self.osd_pct += diff * 0.55
+        if abs(diff) < 0.4:
+            self.osd_pct = float(self.osd_target)
+        self.queue_draw()
+        return True
+
+    def draw_volume_osd(self, cr):
+        now = time.monotonic()
+        alpha = 1.0
+        if now - self.osd_start < 0.06:
+            alpha = (now - self.osd_start) / 0.06
+        left = self.osd_until + 0.22 - now
+        if left < 0.22:
+            alpha = min(alpha, max(0.0, left / 0.22))
+        alpha = max(0.0, min(1.0, alpha))
+
+        pw, ph = 320, 80
+        px, py = (W - pw) / 2, H - 168
+        self.rr(cr, px, py, pw, ph, 16)
+        cr.set_source_rgba(0.05, 0.08, 0.15, 0.94 * alpha)
+        cr.fill()
+        cr.set_line_width(1.4)
+        cr.set_source_rgba(*ACCENT, 0.75 * alpha)
+        self.rr(cr, px + 0.7, py + 0.7, pw - 1.4, ph - 1.4, 16)
+        cr.stroke()
+
+        # Label / value.
+        self.text(cr, px + 66, py + 14, "音量", 14,
+                  (0.62, 0.70, 0.84, alpha))
+        if self.osd_muted:
+            self.text(cr, px + pw - 22, py + 14, "静音", 14,
+                      (1.0, 0.62, 0.35, alpha), align="right")
+        else:
+            self.text(cr, px + pw - 22, py + 14, "%d%%" % round(self.osd_pct),
+                      14, (0.94, 0.96, 1.0, alpha), align="right", bold=True)
+
+        # Speaker icon (vector: the fonts have no reliable speaker glyph).
+        sx, sy = px + 30, py + 30
+        cr.set_source_rgba(0.90, 0.94, 1.0, alpha)
+        cr.move_to(sx, sy + 5)
+        cr.line_to(sx + 6, sy + 5)
+        cr.line_to(sx + 14, sy - 3)
+        cr.line_to(sx + 14, sy + 21)
+        cr.line_to(sx + 6, sy + 13)
+        cr.line_to(sx, sy + 13)
+        cr.close_path()
+        cr.fill()
+        if self.osd_muted:
+            cr.set_line_width(2.2)
+            cr.move_to(sx + 19, sy + 2)
+            cr.line_to(sx + 29, sy + 14)
+            cr.move_to(sx + 29, sy + 2)
+            cr.line_to(sx + 19, sy + 14)
+            cr.stroke()
+            color = (1.0, 0.62, 0.35, alpha)
+        else:
+            cr.set_line_width(1.8)
+            cr.arc(sx + 14, sy + 9, 7, -0.85, 0.85)
+            cr.stroke()
+            cr.arc(sx + 14, sy + 9, 12, -0.85, 0.85)
+            cr.stroke()
+            color = (0.20, 0.78, 0.98, alpha)
+
+        # Bar.
+        bx, by, bw, bh = px + 66, py + 46, pw - 88, 10
+        self.rr(cr, bx, by, bw, bh, 5)
+        cr.set_source_rgba(0.18, 0.24, 0.36, alpha)
+        cr.fill()
+        if self.osd_pct > 0:
+            self.rr(cr, bx, by, max(3.0, bw * self.osd_pct / 100.0), bh, 5)
+            cr.set_source_rgba(*color)
+            cr.fill()
+
+    def draw_bottom(self, cr):
+        y = H - 36
+        self.text(cr, 18, y + 8, "Ⓐ 选择", 14, DIM)
+        self.text(cr, 92, y + 8, "Ⓑ 返回", 14, DIM)
+        glyphs = ["⌕", "⚙", "↻", "⏻"]
+        x = W - 18 - 4 * 34 - 3 * 10
+        for i, gch in enumerate(glyphs):
+            cx = x + i * (34 + 10)
+            cr.set_source_rgba(0.10, 0.16, 0.28, 0.85)
+            cr.arc(cx + 17, y + 15, 15, 0, 6.2832)
+            cr.fill()
+            color = (1.0, 0.45, 0.20) if gch == "⏻" else DIM
+            if (self.screen == "home" and self.focus == "buttons"
+                    and i == self.bsel):
+                cr.set_line_width(2.2)
+                cr.set_source_rgb(*ACCENT)
+                cr.arc(cx + 17, y + 15, 18, 0, 6.2832)
+                cr.stroke()
+                color = TEXT
+            if gch == "⏻":
+                # The power glyph U+23FB is missing from the console GTK
+                # font (it rendered as a tofu box with "23 F8" inside).
+                # Draw the standard IEC power symbol with Cairo instead.
+                icx, icy = cx + 17, y + 15
+                cr.set_line_width(2.0)
+                cr.set_source_rgb(*color)
+                cr.arc(icx, icy, 6.2, -0.9, 4.04)
+                cr.stroke()
+                cr.move_to(icx, icy - 9.0)
+                cr.line_to(icx, icy - 2.2)
+                cr.stroke()
+            else:
+                self.text(cr, cx + 17, y + 6, gch, 16, color,
+                          align="center")
+
+    # -------------------------------------------------------------- input --
+    def on_key(self, widget, ev):
+        k = ev.keyval
+        self.toast = ""
+        if k in (Gdk.KEY_q,) and self.screen == "home":
+            Gtk.main_quit()
+            return True
+        if k == Gdk.KEY_Escape:
+            if self.screen == "home":
+                # A157: B (mapped to Escape by gp2kb) used to quit the
+                # launcher and dump the user on the text boot menu.  On the
+                # home screen B now only backs out of the round buttons; the
+                # launcher is left only through the power menu or the
+                # keyboard-only `q` shortcut.
+                self.focus = "cards"
+            elif self.screen == "games":
+                self.screen = "platforms"
+            elif self.screen == "platforms":
+                self.screen = "home"
+            elif self.screen == "search":
+                self.screen = "home"
+                self.focus = "cards"
+            elif self.screen == "settings":
+                self.screen = getattr(self, "settings_back", "apps")
+            elif self.screen in ("history", "favorites", "apps"):
+                self.screen = "home"
+            elif self.screen == "confirm":
+                self.screen = getattr(self, "confirm_back", "apps")
+                if self.screen == "home":
+                    self.focus = "buttons"
+            self.queue_draw()
+            return True
+        if self.screen == "home":
+            if self.focus == "buttons":
+                if k == Gdk.KEY_Up:
+                    self.focus = "cards"
+                elif k == Gdk.KEY_Left:
+                    self.bsel = (self.bsel - 1) % 4
+                elif k == Gdk.KEY_Right:
+                    self.bsel = (self.bsel + 1) % 4
+                elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+                    self.button_action()
+                self.queue_draw()
+                return True
+            if k in (Gdk.KEY_Super_L, Gdk.KEY_Super_R, Gdk.KEY_F13):
+                self.screen = "apps"
+                self.asel = 0
+                self.queue_draw()
+                return True
+            if k == Gdk.KEY_Down:
+                self.focus = "buttons"
+                self.bsel = 0
+                self.queue_draw()
+                return True
+            if k == Gdk.KEY_Left:
+                self.sel = (self.sel - 1) % len(HOME)
+            elif k == Gdk.KEY_Right:
+                self.sel = (self.sel + 1) % len(HOME)
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+                act = HOME[self.sel][1]
+                if act == "games":
+                    self.platforms = self.scan_platforms()
+                    self.screen = "platforms"
+                    self.psel = 0
+                elif act == "retroarch":
+                    try:
+                        write_launch_req("retroarch")
+                    except OSError:
+                        pass
+                    Gtk.main_quit()
+                elif act == "fav":
+                    self.screen = "favorites"
+                    self.fsel = 0
+                elif act == "history":
+                    self.screen = "history"
+                    self.hsel = 0
+                elif act == "apps":
+                    self.screen = "apps"
+                    self.asel = 0
+            self.queue_draw()
+            return True
+        if self.screen == "platforms":
+            cols, rows = 4, 3
+            if k == Gdk.KEY_Left:
+                self.psel = max(0, self.psel - 1)
+            elif k == Gdk.KEY_Right:
+                self.psel = min(len(self.platforms) - 1, self.psel + 1)
+            elif k == Gdk.KEY_Up:
+                self.psel = max(0, self.psel - cols)
+            elif k == Gdk.KEY_Down:
+                self.psel = min(len(self.platforms) - 1, self.psel + cols)
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+                self.plat = self.platforms[self.psel][1]
+                self.screen = "games"
+                self._glist_loaded = None
+            self.queue_draw()
+            return True
+        if self.screen == "games":
+            if k == Gdk.KEY_Up:
+                self.gsel = max(0, self.gsel - 1)
+            elif k == Gdk.KEY_Down:
+                self.gsel = min(len(self.games) - 1, self.gsel + 1)
+            elif k == Gdk.KEY_space:
+                if self.games:
+                    self.toggle_favorite(self.plat, self.games[self.gsel])
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                if self.games:
+                    self.launch_game(self.plat, self.games[self.gsel])
+            self.queue_draw()
+            return True
+        if self.screen in ("history", "favorites", "apps"):
+            if self.screen == "apps":
+                items = APPS
+                sel = "asel"
+            else:
+                key = "history" if self.screen == "history" else "favorites"
+                items = self.state.get(key, [])
+                sel = "hsel" if self.screen == "history" else "fsel"
+            cur = getattr(self, sel)
+            if k == Gdk.KEY_Up:
+                setattr(self, sel, max(0, cur - 1))
+            elif k == Gdk.KEY_Down:
+                setattr(self, sel, min(max(0, len(items) - 1), cur + 1))
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                if self.screen == "apps":
+                    kind = items[cur][1]
+                    if kind == "settings":
+                        self.load_settings()
+                        self.settings_back = "apps"
+                        self.screen = "settings"
+                        self.ssel = 0
+                    elif kind == "poweroff":
+                        self.confirm = "poweroff"
+                        self.confirm_back = "apps"
+                        self.screen = "confirm"
+                    elif kind == "reboot":
+                        self.confirm = "reboot"
+                        self.screen = "confirm"
+                    elif kind == "files":
+                        self.open_files()
+                        self.queue_draw()
+                        return True
+                    else:
+                        try:
+                            write_launch_req(kind)
+                        except OSError:
+                            pass
+                        Gtk.main_quit()
+                elif items:
+                    e = items[cur]
+                    self.launch_game(e["p"], e["n"])
+            self.queue_draw()
+            return True
+        if self.screen == "settings":
+            rows = self.settings_rows()
+            if k == Gdk.KEY_Up:
+                self.ssel = max(0, self.ssel - 1)
+            elif k == Gdk.KEY_Down:
+                self.ssel = min(len(rows) - 1, self.ssel + 1)
+            elif k in (Gdk.KEY_Left, Gdk.KEY_Right):
+                if self.ssel < 2:
+                    d = -5 if k == Gdk.KEY_Left else 5
+                    if self.ssel == 0:
+                        self.bright = max(0, min(100, self.bright + d))
+                        self.set_brightness(self.bright)
+                    else:
+                        self.vol = max(0, min(100, self.vol + d))
+                        self.set_volume(self.vol)
+                        self.show_volume_osd(self.vol, False)
+                elif self.ssel == len(rows) - 1:
+                    self.cycle_theme(-1 if k == Gdk.KEY_Left else 1)
+                else:
+                    self.toggle_setting(self.ssel)
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter,
+                       Gdk.KEY_space) and self.ssel >= 2:
+                if self.ssel == len(rows) - 1:
+                    self.cycle_theme(1)
+                else:
+                    self.toggle_setting(self.ssel)
+            self.queue_draw()
+            return True
+        if self.screen == "search":
+            letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#"
+            if k == Gdk.KEY_Left:
+                self.search_letter = (self.search_letter - 1) % len(letters)
+                self.filter_search()
+            elif k == Gdk.KEY_Right:
+                self.search_letter = (self.search_letter + 1) % len(letters)
+                self.filter_search()
+            elif k == Gdk.KEY_Up:
+                self.ssearch = max(0, self.ssearch - 1)
+            elif k == Gdk.KEY_Down:
+                self.ssearch = min(max(0, len(self.search_results) - 1),
+                                   self.ssearch + 1)
+            elif k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                if self.search_results:
+                    p, n = self.search_results[self.ssearch]
+                    self.launch_game(p, n)
+            self.queue_draw()
+            return True
+        if self.screen == "confirm":
+            if k in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                try:
+                    write_launch_req(self.confirm)
+                except OSError:
+                    pass
+                Gtk.main_quit()
+            elif k == Gdk.KEY_Escape:
+                self.screen = getattr(self, "confirm_back", "apps")
+                if self.screen == "home":
+                    self.focus = "buttons"
+            self.queue_draw()
+            return True
+        return False
+
+
+if __name__ == "__main__":
+    Launcher()
+    Gtk.main()

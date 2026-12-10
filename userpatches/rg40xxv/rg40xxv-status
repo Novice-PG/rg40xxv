@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""i3bar status line for the RG40XX V (640x480 - every pixel is accounted for).
+
+Replaces i3status, which cannot colour a value (no load meter, no way to make
+a bar) and whose default line ran ~163 characters (~980px) against a 640px
+bar: i3bar clips from the LEFT, so half of it - IPv6 and the whole WiFi
+string - had never been visible at all.
+
+ONE COLOUR RULE FOR EVERYTHING (the user's spec, replacing the earlier
+per-metric thresholds which "颜色变更条件有点问题"):
+
+    0-40%   green   #00d75a
+    41-70%  yellow  #ffd400
+    71-100% red     #ff3b30
+
+Each metric is turned into a PRESSURE percentage first - how far along it is
+towards being a problem - and then the same three bands are applied. High
+pressure is red, so for values where MORE is worse the reading itself is the
+percentage, and for values where LESS is worse (free space, free memory,
+battery charge) the percentage is the complement:
+
+    load      load / cpu_count * 100        0.02/4   ->   0.5%  green
+    temp      ITS OWN SCALE - see below, degrees are not a 0-based
+              percentage: a 51C idle is not "51% of anything"
+    freq      MHz / max_MHz * 100           480      ->  32%    green
+                                                  1512 -> 100%   red
+    memory    used / MemTotal * 100         750M free of 975M -> 23% green
+    disk      used / total * 100            FREE 90%           -> 10% green
+    battery   100 - charge                  BAT 87%            -> 13% green
+              CHARGING = accent blue + '+' where the pad space was
+              (BAT 87% -> BAT+87%, same width): "充电时该怎么显示" was left
+              undecided until 2026-10-04 - user picked "+ and charging blue"
+              (day #3d6fb4 / night #7fb2e8) over colour-only or text-only.
+              Full/Not charging keep the pressure band as before.
+
+    volume    NO COLOUR (white) - "V音量不必改色"
+    bluetooth NO COLOUR (white) - "BTON那个不必改色"
+    uptime    white     clock white
+
+TEMPERATURE IS THE ONE EXCEPTION, and the user was right that the bands
+could not be applied to it: "温度不是从零开始的" - nobody's CPU idles at 5C,
+so treating Celsius as a 0-100 percentage put a perfectly healthy 51C in the
+yellow band and made "how warm is warm" a guess. The bands are therefore
+taken from THIS board's own thermal zone rather than invented, read from
+/sys/class/thermal/thermal_zone2 (type=cpu-thermal):
+
+    trip_point_0  60000 mC  60C   passive - cpufreq starts throttling
+    trip_point_1  70000 mC  70C   passive - throttling steps up
+    trip_point_2 110000 mC 110C   critical - power off
+
+so the bar colours the same thresholds the hardware itself uses:
+
+    < 60C   green   below the first trip: normal for this fanless handheld
+                     (measured 41-52C idle)
+    60-69C  yellow  the SoC is already throttling - worth seeing
+    >= 70C  red     the second trip (measured 75C flat out on 4 cores)
+
+The user's first suggestion was 0-59 / 60-65 / 65+; 65 was rejected in
+favour of the kernel's own 70, because sustained load on this board sits
+between 60 and 69 - a 65C red line would show red during ordinary play
+while the hardware is not yet doing anything about it. Shift TEMP_RED to 65
+if you want the earlier warning: it is one constant.
+
+Battery is grey "BAT -- " only because this board has no battery node at all
+(you must remove the battery before opening the case); grey marks "not
+present", which is a state rather than a level, so it stays outside the bands.
+
+CPU FREQUENCY is the AVERAGE of all four cores' scaling_cur_freq (the user
+asked "取得平均值还是什么"). It is an average now rather than a plain cpu0
+read: related_cpus is "0 1 2 3", i.e. the four cores share one cpufreq
+policy, and a direct read confirmed all four always report the identical
+value (1512000 together, 480000 together) - so averaging costs three extra
+file reads per tick and changes nothing today, while staying right if the
+cores ever split into separate policies.
+
+FIXED WIDTH - this is why the blocks are padded the way they are.
+i3bar right-aligns the whole line, so whenever a number gained a digit
+(480 -> 1512, or load 9.79 -> 10.02) every block to its LEFT slid sideways by
+one character (~8px) - the user saw the entire status jump, twice. Every field
+is therefore padded to a constant character count, and the line is a constant
+65 characters:
+
+    BAT --     7    both states 7 wide, so plugging a battery in could not
+                    move the line either
+    ██░░░       5    "█"*n + "░"*(5-n)   A50: solid cell + shade track,
+                             always 5 - the fill IS the value, and the
+                             colour (green/yellow/red) says how bad
+    51°C       4    %2d°C          clamped to 99 so it stays 2 digits
+    480MHZ     7    %4dMHZ         MHz, not Hz: "1512000000HZ" was "0太多"
+    750M       4    %3dM
+    FREE  9%   8    FREE%3d%%      9% and 100% both fit
+    V 55%      5    V%3d%%         100% fits without growing
+    BT ON      6    "BT ON " / "BT OFF" - equal length, so the Bluetooth
+                             state cannot shift the line either
+    3h34m      6    %2dh%02dm / %2dd%02dh / %5dm
+    21:55      5    %H:%M
+    ↓5.4M ↑120K 11  "↓%-4s ↑%-4s"  A50: two fixed 4-char slots, so the
+                             rate changing cannot move anything either;
+                             "↓--  ↑--  " when there is no link
+
+BLOCK ORDER (the user asked for FREE to sit directly left of the volume):
+
+    battery | load | temp | freq | memory | FREE | net | volume | bt |
+    uptime | clock
+
+Layout, measured: the bar font is `pango:DejaVu Sans Mono 10` (i3 config
+line 3, NOT fc-match's default) = 8.03px per character, and i3bar puts SEP
+pixels between blocks. The workspace button is x=0..17 and the status is
+right-aligned to x=639, so 622px is all there is. Pre-A50 (10 blocks,
+SEP=10): 65 chars x 8.03 + 9 x 10 = 611px -> 11px spare. A50 (11 blocks,
+SEP=7): 68 x 8.03 + 10 x 7 = 616px -> 6px spare. Past that i3bar starts
+clipping "BAT" off the left.
+
+REFRESH: real-time. The script ticks every 0.5s and pushes a new JSON line
+ONLY when something actually changed, so a volume keypress shows up within
+half a second instead of the old 5s (measured: new value visible in the bar
+0.9s after the key). Per-field cadence:
+
+  volume/temp/freq/mem/disk/clock/uptime/battery   every tick (amixer sget is
+                                                   10ms on this hardware)
+  CPU load                                         every tick - A47 replaced
+                                                   the old 1-minute loadavg
+                                                   average, which could not
+                                                   hope to track a frequency
+                                                   that moves per tick
+  net rx/tx                                        every tick - A50: one
+                                                   /proc/net/dev diff plus
+                                                   one carrier read, no
+                                                   process spawned
+  bluetooth                                        every 5s - bluetoothctl show
+                                                   is a D-Bus round trip (23ms)
+
+A block that reads badly keeps its previous value rather than flickering to a
+placeholder: a vanishing frequency block would make the whole line jump.
+
+i3bar protocol, verified against i3status in output_format=i3bar mode:
+
+    {"version":1}
+    [{...},{...}]
+    ,[{...},{...}]
+
+Nothing here may raise: a failed read keeps the previous shape rather than
+killing status_command, which would leave the bar stale until i3 restarts
+(i3bar does NOT respawn a dead status command - measured).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+
+TICK = 0.5          # seconds between checks - this is the "real-time" rate
+BT_EVERY = 10       # ticks between bluetoothctl queries
+SEP = 7             # separator_block_width (px); A50: 10 -> 7, because 11
+                    # blocks now share the line and the net block needs the
+                    #30px (10 gaps x 3px) - see the layout note up top
+MARKUP = "none"     # plain text, never pango
+
+# Day/night aware (rg40xxv-theme writes ~/.config/rg40xxv/theme). The bar
+# background itself comes from the i3 config's THEME-BAR block, which the
+# same switcher swaps - and i3 pushes that to the *running* i3bar over IPC
+# without restarting status_command. Measured 2026-10-03: i3bar pid 1319
+# and rg40xxv-status pid 1323 both outlived a 07:00 theme switch (both
+# started 04:23), so the palette used to stay on the OLD theme while the
+# background moved to the new one - white ink on the cream day bar, which
+# is exactly the "右上角看不清楚" bug (A29). The palette is therefore
+# re-read on every tick instead of once at startup.
+_THEME_STATE = {}            # last applied theme name
+
+
+def _theme_name():
+    try:
+        with open(os.path.expanduser("~/.config/rg40xxv/theme")) as _fh:
+            return _fh.read().strip()
+    except (IOError, OSError):
+        return "day"          # daytime light is the requested default
+
+
+def _mark_applied():
+    """Tell rg40xxv-theme that this theme's colours are on screen.
+
+    The switcher writes the theme file, waits for this marker, and only
+    then rewrites the i3 THEME-BAR block and reloads - so the bar
+    background can never be flipped while this feeder still renders the
+    old palette (A29: white ink on the cream day bar). Called after a
+    frame is pushed, never for a frame that hit the fallback path.
+    """
+    # The PALETTE name, not the file name: the file may already hold the
+    # next theme while this frame still renders the previous one, and the
+    # switcher uses this marker as proof of what is actually on screen.
+    path = os.path.expanduser("~/.config/rg40xxv/.applied")
+    name = _THEME_STATE.get("name", "day")
+    try:
+        with open(path, "r") as _fh:
+            if _fh.read().strip() == name:
+                return
+    except (IOError, OSError):
+        pass
+    try:
+        with open(path, "w") as _fh:
+            _fh.write(name)
+    except (IOError, OSError):
+        pass
+
+
+def _wait_for_go(max_wait=2.0):
+    """Hold the new frame until the switcher drops .go (night only).
+
+    rg40xxv-theme night rewrites the i3 blocks and reloads FIRST, then
+    writes .go - so this frame's white ink can only land on the bar
+    background that already switched. Pushing earlier would flash white
+    over the still-cream day bar (the A29 sighting). Bounded: if the
+    switcher dies mid-switch we push anyway after max_wait.
+    """
+    path = os.path.expanduser("~/.config/rg40xxv/.go")
+    name = _THEME_STATE.get("name")
+    deadline = time.monotonic() + max_wait
+    while time.monotonic() < deadline:
+        try:
+            with open(path, "r") as _fh:
+                if _fh.read().strip() == name:
+                    return True
+        except (IOError, OSError):
+            pass
+        time.sleep(0.05)
+    return False
+
+
+_PALETTES = {
+    # GREY is "not there" - a state, not a level.
+    "night": {"GREEN": "#00d75a", "YELLOW": "#ffd400", "RED": "#ff3b30",
+              "WHITE": "#ffffff", "GREY": "#8a8a8a",
+              "CHARGE": "#7fb2e8"},
+    # Day: dark ink on the light bar (#e9e6de); the level colours are
+    # deepened, not kept, because #ffd400 on cream is unreadable and the
+    # spec asks for low saturation on the light theme.
+    "day":   {"GREEN": "#00873c", "YELLOW": "#9a7b00", "RED": "#c62f22",
+              "WHITE": "#2b2f36", "GREY": "#77746c",
+              "CHARGE": "#3d6fb4"},
+}
+
+
+def apply_theme():
+    """Point the module palette at whatever the theme file says right now.
+
+    Called every tick: one small read, and it bails out before touching
+    anything when the name has not changed, so block colours do not churn
+    frame to frame. Without this the bar background and the ink can end up
+    on two different themes (see the note above).
+    """
+    global GREEN, YELLOW, RED, WHITE, GREY, CHARGE
+    name = _theme_name()
+    if _THEME_STATE.get("name") == name:
+        return False
+    pal = _PALETTES.get(name, _PALETTES["day"])
+    GREEN, YELLOW, RED = pal["GREEN"], pal["YELLOW"], pal["RED"]
+    WHITE, GREY = pal["WHITE"], pal["GREY"]
+    CHARGE = pal["CHARGE"]
+    _THEME_STATE["name"] = name
+    return True
+
+
+apply_theme()
+
+CELLS = 5           # load bar cells - 8 was visually too dominant
+# A47: /proc/stat is a monotonic jiffy counter, so a sample only means
+# anything against the previous one. Both are in USER_HZ (100), hence 10
+# units = 0.1s: anything shorter than that is rounding, not load.
+STAT_MIN_DELTA = 10
+_stat_prev = None   # (total, busy) of the previous sample
+_stat_last = None   # last (text, colour) actually rendered
+
+# A50 net block: /proc/net/dev is a monotonic byte counter, so a rate only
+# means anything against the previous tick's sample. 0.1s floor, same idea
+# as STAT_MIN_DELTA, for the same reason.
+_net_prev = None            # (monotonic, rx, tx) of the previous sample
+_net_last = ("--", "--")    # last rendered (rx/s, tx/s) strings
+
+# temperature bands, in degrees - NOT percentages (see the docstring):
+# copied from thermal_zone2's own trip points, 60000 and 70000 mC
+TEMP_YELLOW = 60    # first passive trip: throttling starts
+TEMP_RED = 70       # second passive trip: throttling steps up (set 65 for
+                    # an earlier warning - see the docstring)
+
+
+def _band(pressure):
+    """The single colour rule: 0-40 green, 41-70 yellow, 71-100 red.
+
+    pressure is a percentage already - see the module docstring for how each
+    metric is converted - so this is the only place a colour is decided,
+    which is what makes the whole bar consistent.
+    """
+    if pressure <= 40.0:
+        return GREEN
+    if pressure <= 70.0:
+        return YELLOW
+    return RED
+
+
+def _temp_band(celsius):
+    """Green/yellow/red for degrees, with the thresholds the hardware uses.
+
+    This deliberately does NOT call _band(): Celsius is an interval scale,
+    not a percentage of anything, so 51C is not "51% hot". The two cuts are
+    this board's own cpufreq trip points (60C throttling starts, 70C steps
+    up), which is why an idle 51C reads green and the measured 75C under a
+    four-core load reads red.
+    """
+    if celsius < TEMP_YELLOW:
+        return GREEN
+    if celsius < TEMP_RED:
+        return YELLOW
+    return RED
+
+
+# same probe order as rg40xxv-volume: sun4i-codec picks a different mixer
+# control name depending on the DT. On this board the only controls with a
+# pvolume element are "Line Out" and "DAC" - 'Speaker' is a bare switch with
+# no percentage and Master/Headphone do not exist - which is why the original
+# list rendered "V?%" on hardware.
+MIXER_CONTROLS = ("Line Out", "DAC", "Master", "Headphone", "Speaker",
+                  "Power Amplifier", "PCM")
+_mixer_ctl = None     # control that worked last tick (avoids 5 spawns/tick)
+
+PCT = re.compile(r"\[(\d+)%\]")
+
+
+def _read(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _run(argv, timeout=1.5):
+    """Never let a utility hang take the bar down with it."""
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=timeout)
+        return out.stdout or ""
+    except Exception:
+        return ""
+
+
+def battery():
+    """("BAT -- ", grey) with no battery node, ("BAT 90%", colour) with one.
+
+    Both states are exactly 7 characters - "BAT--" used to be 5, so attaching
+    a battery would have widened the line by 2 and shoved everything right of
+    it sideways. Pressure is 100-charge, so a full battery is green and a
+    flattening one goes red at 30% remaining.
+
+    While Charging the pad space becomes '+' ("BAT 90%" -> "BAT+90%", the
+    width cannot move) and the block takes the CHARGE accent instead of the
+    band - decided with the user 2026-10-04. Full / Not charging / Unknown
+    keep the ordinary pressure band: '+' means electrons are flowing NOW.
+    """
+    try:
+        entries = sorted(os.listdir("/sys/class/power_supply"))
+    except OSError:
+        return ("BAT -- ", GREY)
+    for entry in entries:
+        base = "/sys/class/power_supply/" + entry
+        if _read(base + "/type") != "Battery":
+            continue
+        capacity = _read(base + "/capacity")
+        if capacity and capacity.isdigit():
+            value = int(capacity)
+            text = "BAT%3d%%" % value
+            if _read(base + "/status") == "Charging":
+                return (text.replace(" ", "+", 1), CHARGE)
+            return (text, _band(100 - value))
+        return ("BAT  ?%", YELLOW)
+    return ("BAT -- ", GREY)
+
+
+def disk_free():
+    """("FREE 90%", colour) - free space on / as a percentage (the absolute
+    GiB figure was opaque), padded to 8 so 9% and 100% occupy the same room.
+
+    Pressure is USED, not free: FREE 90% is 10% used -> green, because
+    colouring the displayed 90% would paint a nearly empty disk red."""
+    try:
+        usage = shutil.disk_usage("/")
+        pct = round(usage.free * 100.0 / usage.total)
+        return ("FREE%3d%%" % pct, _band(100 - pct))
+    except OSError:
+        return ("FREE  ?%", YELLOW)
+
+
+def load_meter():
+    """CPU busy percent as a coloured bar: (text, colour).
+
+    A47: this used to show /proc/loadavg's 1-minute average divided by the
+    core count. A 60-second exponentially weighted average cannot follow a
+    frequency that moves every 0.5s, so the load and frequency blocks never
+    appeared to agree - they were simply measuring different things over
+    timescales a hundredfold apart.
+
+    Now: busy = total - idle - iowait, taken over the delta since the
+    previous sample, sampled every tick. The 0-40/41-70/71-100 bands are
+    unchanged, so "red" now means that much of the CPU is genuinely working.
+
+    The text is a 5-cell gauge: a solid block (U+2588) for the used share
+    and a light shade (U+2591) for the rest - always exactly CELLS
+    characters, so the fill alone carries the value and nothing else on the
+    line can be shoved sideways. A50 dropped the brackets and the printed
+    percent for this: the fill is the reading and the colour (from _band,
+    green/yellow/red) says how bad it is, and the 8 characters saved paid
+    for the net block.
+
+    A block that reads badly keeps its previous value: the first call only
+    establishes the baseline, and a delta too small to divide by returns the
+    last real reading rather than a bogus 0 or 100.
+    """
+    global _stat_prev, _stat_last
+    if _stat_last is None:
+        _stat_last = ("░" * CELLS, YELLOW)
+    raw = _read("/proc/stat")
+    if raw:
+        try:
+            nums = [int(x) for x in raw.split("cpu ", 1)[1].split()[:8]]
+        except (ValueError, IndexError):
+            nums = []
+        if len(nums) >= 5:
+            idle_all = nums[3] + nums[4]
+            total = sum(nums)
+            prev, _stat_prev = _stat_prev, (total, total - idle_all)
+            if prev is not None and total - prev[0] >= STAT_MIN_DELTA:
+                pct = 100.0 * ((total - idle_all) - prev[1]) / (total - prev[0])
+                pct = max(0.0, min(100.0, pct))
+                filled = int(round(pct * CELLS / 100.0))
+                # A50: solid cells for the used share, shade for the track,
+                # always CELLS characters - colour comes from _band below.
+                _stat_last = ("█" * filled + "░" * (CELLS - filled),
+                              _band(pct))
+    return _stat_last
+
+
+def _rate(n):
+    """bytes/s -> at most 4 chars: "456", "120K", "5.4M", "999M".
+
+    The cap is not cosmetic: the net block is two fixed 4-character slots
+    ("↓%-4s ↑%-4s"), and a value that outgrew its slot would push temp,
+    freq, memory and everything right of it sideways every tick.
+    """
+    if n < 1000:
+        return "%d" % n
+    if n < 1000000:
+        return "%dK" % (n // 1000)
+    if n < 100000000:
+        s = "%.1fM" % (n / 1000000.0)
+        if len(s) <= 4:
+            return s          # "%.1fM" rounds 9.96M up to "10.0M" = 5 chars
+        return "%dM" % round(n / 1000000.0)   # round, not floor: 9.96M -> 10M
+    return "999M"
+
+
+def _link_up():
+    """True when any non-lo interface reports carrier.
+
+    /sys/class/net/<if>/carrier is 1 only when the interface is really
+    carrying - for wlan0 that means associated. Interfaces that are down
+    make the read fail, which is the same answer.
+    """
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return False
+    for name in names:
+        if name == "lo" or name.startswith("."):
+            continue
+        try:
+            with open("/sys/class/net/%s/carrier" % name) as fh:
+                if fh.read().strip() == "1":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def net_rate():
+    """(rx/s, tx/s, link_up) - A50's net block.
+
+    Two file reads per tick (/proc/net/dev and one carrier) and no process
+    spawned, which is why this can run every 0.5s. The strings are the
+    previous tick's result until the first delta lands.
+    """
+    global _net_prev, _net_last
+    up = _link_up()
+    raw = _read("/proc/net/dev")
+    if not raw:
+        return (_net_last[0], _net_last[1], up)
+    rx = tx = 0
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue          # the two banner lines have no colon
+        name, rest = line.split(":", 1)
+        if name.strip() == "lo":
+            continue
+        f = rest.split()
+        if len(f) < 9:
+            continue
+        try:
+            rx += int(f[0])
+            tx += int(f[8])
+        except ValueError:
+            continue
+    now = time.monotonic()
+    prev, _net_prev = _net_prev, (now, rx, tx)
+    if prev is not None and now - prev[0] >= 0.1:
+        dt = now - prev[0]
+        _net_last = (_rate(max(0.0, (rx - prev[1]) / dt)),
+                     _rate(max(0.0, (tx - prev[2]) / dt)))
+    return (_net_last[0], _net_last[1], up)
+
+
+def temperature():
+    """("51°C", colour) from cpu-thermal - the zone that governs throttling,
+    and on a fanless handheld the number you actually want to watch.
+
+    NOT the percentage bands: degrees are not 0-based, so a healthy idle
+    51C would have read "51%" and landed in the yellow band. _temp_band
+    uses the hardware's own trip points instead - sub-60 green (measured
+    41-52C idle), 60-69 yellow (throttling has started), 70+ red (the
+    second trip; the measured peak flat out is 75C).
+
+    %2d keeps the width at 4 and the value is clamped to 99, so a 3-digit
+    reading could never widen the block.
+    """
+    preferred = ("cpu-thermal", "soc-thermal", "gpu-thermal")
+    zones = []
+    try:
+        names = sorted(os.listdir("/sys/class/thermal"))
+    except OSError:
+        return None
+    for name in names:
+        if not name.startswith("thermal_zone"):
+            continue
+        base = "/sys/class/thermal/" + name
+        zones.append((_read(base + "/type") or "", _read(base + "/temp")))
+
+    def from_raw(raw):
+        if not raw or not raw.isdigit() or int(raw) <= 1000:
+            return None
+        value = min(99, int(raw) // 1000)
+        return ("%2d°C" % value, _temp_band(value))
+
+    for want in preferred:
+        for ztype, raw in zones:
+            if ztype == want:
+                got = from_raw(raw)
+                if got:
+                    return got
+    for _, raw in zones:
+        got = from_raw(raw)
+        if got:
+            return got
+    return None
+
+
+# last known MHz, so a transient "0" from cpufreq cannot shrink the line
+_last_freq_mhz = None
+
+
+def cpu_frequency():
+    """("480MHZ", colour) - the AVERAGE of all four cores, in MHz.
+
+    The user asked twice whether this was an average ("取得平均值还是什么").
+    It is now: every core's scaling_cur_freq is read and averaged. The value
+    would have been identical as a plain cpu0 read, because related_cpus is
+    "0 1 2 3" - one cpufreq policy for the whole cluster - and all four were
+    measured reporting the same number in every state (idle, 1 core busy,
+    4 cores busy). Averaging is kept because it stays correct if the cores
+    ever get separate policies.
+
+    Pressure = MHz / max_MHz * 100, so a parked 480MHz is green and the
+    1512MHz ceiling is red (100%).
+
+    The user asked for MHz after trying Hz: "1512000000HZ" was "0太多了".
+    %4d is the fix for "进位的话会移动整个状态" - 480 and 1512 are the same
+    7 characters, so a frequency carryover can never move the line.
+    """
+    global _last_freq_mhz
+    total = 0
+    count = 0
+    for cpu in range(os.cpu_count() or 4):
+        raw = (_read("/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq"
+                     % cpu)
+               or _read("/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_cur_freq"
+                        % cpu))
+        if raw and raw.isdigit() and int(raw) > 0:
+            total += int(raw)
+            count += 1
+    if count:
+        _last_freq_mhz = (total // count) // 1000
+    if _last_freq_mhz is None:
+        return None
+
+    max_raw = _read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    if max_raw and max_raw.isdigit() and int(max_raw) > 0:
+        pressure = (_last_freq_mhz * 1000) * 100.0 / int(max_raw)
+    else:
+        pressure = 50.0        # no ceiling readable: middle of the road
+    return ("%4dMHZ" % _last_freq_mhz, _band(min(100.0, pressure)))
+
+
+def memory_available():
+    """("750M", colour) - MemAvailable in MB, padded to 3 digits (99M and
+    900M are equal room).
+
+    Pressure is USED/total, not the free amount: 750M free of 975M is 23%
+    used -> green, where colouring the free share would have painted a
+    comfortably empty machine red."""
+    raw = _read("/proc/meminfo")
+    if not raw:
+        return ("  ?M", YELLOW)
+    total = avail = None
+    for line in raw.splitlines():
+        if line.startswith("MemTotal:"):
+            try:
+                total = int(line.split()[1])
+            except (IndexError, ValueError):
+                pass
+        elif line.startswith("MemAvailable:"):
+            try:
+                avail = int(line.split()[1])
+            except (IndexError, ValueError):
+                pass
+    if avail is None:
+        return ("  ?M", YELLOW)
+    if total:
+        return ("%3dM" % (avail // 1024),
+                _band((total - avail) * 100.0 / total))
+    return ("%3dM" % (avail // 1024), YELLOW)
+
+
+def _wpctl_volume():
+    """("V 55%", white) from the PipeWire sink, or None if not reachable.
+
+    A87: once pipewire owns the sink, the bar must read the same volume the
+    volume keys change.  amixer still reports the hardware mixer (which
+    WirePlumber may leave at 0/100 independently), so watching amixer made
+    the keys look dead in the bar even though playback volume changed.
+    """
+    out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=1.0)
+    if not out:
+        return None
+    m = re.search(r"Volume:\s*([0-9.]+)", out)
+    if not m:
+        return None
+    if "[MUTED]" in out:
+        return ("VMUT ", WHITE)
+    return ("V%3d%%" % int(round(float(m.group(1)) * 100)), WHITE)
+
+
+def volume():
+    """("V 55%", white) - padded to 5 so 100% cannot grow.
+
+    NO COLOUR, as asked ("V音量不必改色"): volume has no healthy level, and
+    painting loud red just added noise to a bar that is already full of
+    state. Muted still shows "VMUT ", which is enough of a signal.
+
+    Read every tick - this is the value that made the 5s refresh feel dead:
+    press a volume key and nothing happened for five seconds.
+    """
+    wp = _wpctl_volume()
+    if wp is not None:
+        return wp
+    global _mixer_ctl
+    controls = ((_mixer_ctl,) if _mixer_ctl else ()) + MIXER_CONTROLS
+    seen = set()
+    for ctl in controls:
+        if ctl in seen:
+            continue
+        seen.add(ctl)
+        out = _run(["amixer", "sget", ctl], timeout=1.0)
+        if not out:
+            continue
+        m = PCT.search(out)
+        if not m:
+            continue
+        _mixer_ctl = ctl
+        if "[off]" in out:
+            # padded to 5: "VMUT" alone was one short of "V 55%" and would
+            # have nudged every block to its left when muting
+            return ("VMUT ", WHITE)
+        return ("V%3d%%" % int(m.group(1)), WHITE)
+    return ("V  ?%", WHITE)
+
+
+def bluetooth():
+    """("BT ON ", white) / ("BT OFF", white): is the adapter powered, i.e.
+    did Bluetooth come up this boot.
+
+    NO COLOUR, as asked ("BTON那个不必改色") - on/off is already spelled out
+    in the text.
+
+    The trailing space on "BT ON " is deliberate: both states are 6
+    characters, because "BT on" and "BT off" differ by one and turning
+    Bluetooth off would otherwise slide every block to the left of it
+    sideways. "BT ?? " is 6 for the same reason.
+
+    Queried every 5s rather than every tick: bluetoothctl is a D-Bus round
+    trip (23ms measured) and nothing about it changes fast.
+    """
+    out = _run(["bluetoothctl", "show"], timeout=1.0)
+    if not out:
+        return ("BT ?? ", WHITE)
+    for line in out.splitlines():
+        if line.strip().startswith("Powered:"):
+            if "yes" in line:
+                return ("BT ON ", WHITE)
+            return ("BT OFF", WHITE)
+    return ("BT ?? ", WHITE)
+
+
+def uptime():
+    """("3h34m", white) / 6 characters every way: the 9h59m -> 10h00m
+    rollover must not move anything either. No colour: uptime has no bad
+    state to warn about."""
+    raw = _read("/proc/uptime")
+    if not raw:
+        return ("%5s" % "?", WHITE)
+    try:
+        secs = int(float(raw.split()[0]))
+    except (ValueError, IndexError):
+        return ("%5s" % "?", WHITE)
+    if secs < 3600:
+        return ("%5dm" % (secs // 60), WHITE)
+    if secs < 86400:
+        return ("%2dh%02dm" % (secs // 3600, (secs % 3600) // 60), WHITE)
+    return ("%2dd%02dh" % (secs // 86400, (secs % 86400) // 3600), WHITE)
+
+
+def clock():
+    """("21:55", white) - the date was requested dropped, and seconds were
+    never asked for, so the minute change is the only movement this block
+    makes."""
+    return (time.strftime("%H:%M"), WHITE)
+
+
+def _block(name, text, color=None):
+    # color=None (not color=WHITE) so the default is resolved per call and
+    # therefore follows apply_theme(), instead of being frozen at import.
+    if color is None:
+        color = WHITE
+    return {"name": name, "full_text": text, "color": color, "markup": MARKUP,
+            "separator": True, "separator_block_width": SEP}
+
+
+def build_blocks(load_cached, bt_cached):
+    """Order: battery | load | temp | freq | memory | FREE | net | volume |
+    bt | uptime | clock - FREE sits directly left of the volume (the user's
+    standing rule) and the net block sits directly right of it, so the two
+    "how much is left / how fast is it going" readouts sit together."""
+    bat_text, bat_color = battery()
+    blocks = [_block("battery", bat_text, bat_color),
+              _block("load", load_cached[0], load_cached[1])]
+    temp = temperature()
+    if temp:
+        blocks.append(_block("temp", temp[0], temp[1]))
+    freq = cpu_frequency()
+    if freq:
+        blocks.append(_block("cpufreq", freq[0], freq[1]))
+    mem_text, mem_color = memory_available()
+    blocks.append(_block("memory", mem_text, mem_color))
+    disk_text, disk_color = disk_free()
+    blocks.append(_block("disk", disk_text, disk_color))
+    rx, tx, up = net_rate()
+    if up:
+        blocks.append(_block("net", "↓%-4s ↑%-4s" % (rx, tx)))
+    else:
+        # A50 offline frame: the SAME 11 characters, so only the moment of
+        # connecting/disconnecting reflows the bar - but red, so a dropped
+        # link cannot sit there looking like quiet traffic (A33's silent
+        # disconnection is exactly the failure this has to make obvious).
+        blocks.append(_block("net", "↓%-4s ↑%-4s" % ("--", "--"), RED))
+    vol_text, vol_color = volume()
+    blocks.append(_block("volume", vol_text, vol_color))
+    blocks.append(_block("bluetooth", bt_cached[0], bt_cached[1]))
+    blocks.append(_block("uptime", *uptime()))
+    blocks.append(_block("clock", *clock()))
+    # the last block must not draw a trailing separator into the edge
+    blocks[-1]["separator"] = False
+    return blocks
+
+
+def main():
+    print('{"version":1}', flush=True)
+    print("[", flush=True)
+    load_cached = load_meter()
+    bt_cached = bluetooth()
+    last_line = None
+    tick = 0
+    try:
+        while True:
+            started = time.monotonic()
+            built_ok = False
+            try:
+                changed = apply_theme()  # follow a theme switch without
+                                         # needing a restart (apply_theme)
+                # A47: load is one small /proc/stat read, so it is sampled
+                # every tick now and its old sampling cache is gone - which
+                # also removes its palette staleness, because _band() is
+                # called after apply_theme() above and thus bakes the
+                # freshly resolved colours into this frame.
+                load_cached = load_meter()
+                if changed or tick % BT_EVERY == 0:
+                    # The BT block sits in the top-right corner, so a stale
+                    # white there is exactly the A29 "白字白底" sighting.
+                    # Refresh before building so the first frame after a
+                    # switch is uniformly the new palette; rg40xxv-theme
+                    # waits for it.
+                    bt_cached = bluetooth()
+                if changed and _THEME_STATE.get("name") == "night":
+                    # Night: background flips first, this frame is held
+                    # until rg40xxv-theme writes .go right after reload.
+                    _wait_for_go()
+                blocks = build_blocks(load_cached, bt_cached)
+                line = json.dumps(blocks, ensure_ascii=False)
+                built_ok = True
+            except Exception:
+                # never let one bad read take the whole bar down
+                line = json.dumps([_block("status", "")], ensure_ascii=False)
+            # push only on change: i3bar renders whatever it last received,
+            # and re-sending identical frames would just burn CPU
+            if line != last_line:
+                print(("" if last_line is None else ",") + line, flush=True)
+                last_line = line
+            if built_ok:
+                _mark_applied()
+            tick += 1
+            time.sleep(max(0.0, TICK - (time.monotonic() - started)))
+    except (BrokenPipeError, KeyboardInterrupt):
+        # i3bar going away is normal (i3 reload/restart)
+        try:
+            os.close(1)
+        except OSError:
+            pass
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,19 @@
+#!/bin/sh
+# A144: raise the H616 codec DAPM pop time as early as possible.
+#
+# The speaker PA is a GPIO toggled from the codec DAPM "Speaker" widget.  A
+# 0 ms DAPM transition (the kernel default here) gives the amp input no time
+# to settle, so power-up produces an audible pop.  A larger value measurably
+# softens it (tested 0 vs 1500 ms on hardware).
+#
+# Runs before alsa-restore/PipeWire, so the value is in place for the first
+# PCM open at boot.
+P="/sys/kernel/debug/asoc/H616 Audio Codec/dapm_pop_time"
+i=0
+while [ ! -e "$P" ] && [ "$i" -lt 200 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+[ -e "$P" ] || exit 0
+echo 1500 > "$P" 2>/dev/null || true
+exit 0
