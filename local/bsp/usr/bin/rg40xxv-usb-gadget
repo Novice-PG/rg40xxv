@@ -1,0 +1,127 @@
+#!/bin/sh
+# RG40XXV USB-C gadget: a serial console and/or an Ethernet port over the
+# charging port, so the board can be reached even when networking is broken.
+#
+# The board has no UART header, so this is the rescue channel for first boots
+# and for debugging.  It only runs while the port is in device mode: if an OTG
+# adapter is plugged in (ID grounded), there is no UDC and the script does
+# nothing, leaving the port free for USB host use.
+#
+# Usage: rg40xxv-usb-gadget [off|net|serial|both]
+# Without an argument the mode from /etc/rg40xxv-usb.conf is used.
+
+set -u
+
+CONF=/etc/rg40xxv-usb.conf
+GADGET=/sys/kernel/config/usb_gadget/rg40xxv
+MODE=both
+
+[ -r "${CONF}" ] && . "${CONF}"
+case "${1:-}" in
+	off | net | serial | both) MODE="$1" ;;
+	"" | start) ;;
+	-h | --help)
+		echo "usage: $0 [off|net|serial|both]"
+		exit 0
+		;;
+	*)
+		echo "unknown mode: $1" >&2
+		exit 1
+		;;
+esac
+
+has_net=0
+has_serial=0
+case "${MODE}" in
+	net) has_net=1 ;;
+	serial) has_serial=1 ;;
+	both) has_net=1; has_serial=1 ;;
+	off) ;;
+esac
+
+teardown() {
+	if [ -d "${GADGET}" ]; then
+		echo "" > "${GADGET}/UDC" 2>/dev/null || true
+		for link in "${GADGET}"/configs/c.1/*; do
+			[ -L "${link}" ] && rm -f "${link}"
+		done
+		rmdir "${GADGET}/functions/acm.GS0" 2>/dev/null || true
+		rmdir "${GADGET}/functions/ecm.usb0" 2>/dev/null || true
+		rmdir "${GADGET}/configs/c.1/strings/0x409" 2>/dev/null || true
+		rmdir "${GADGET}/configs/c.1" 2>/dev/null || true
+		rmdir "${GADGET}/strings/0x409" 2>/dev/null || true
+		rmdir "${GADGET}" 2>/dev/null || true
+	fi
+	systemctl stop rg40xxv-usb-console.service getty@ttyGS0.service 2>/dev/null || true
+}
+
+# Always start from a clean state so a mode change is applied in full.
+teardown
+
+if [ "${MODE}" = "off" ]; then
+	echo "rg40xxv-usb-gadget: off"
+	exit 0
+fi
+
+modprobe libcomposite 2>/dev/null || true
+[ "${has_net}" = "1" ] && { modprobe usb_f_ecm 2>/dev/null || true; }
+[ "${has_serial}" = "1" ] && { modprobe usb_f_acm 2>/dev/null || true; }
+
+udc="$(ls /sys/class/udc 2>/dev/null | head -n 1)"
+if [ -z "${udc}" ]; then
+	echo "rg40xxv-usb-gadget: no UDC, port is in host mode; gadget not started"
+	exit 0
+fi
+
+mkdir -p "${GADGET}"
+echo 0x1d6b > "${GADGET}/idVendor"
+echo 0x0104 > "${GADGET}/idProduct"
+echo 0x0100 > "${GADGET}/bcdDevice"
+echo 0x0200 > "${GADGET}/bcdUSB"
+
+mkdir -p "${GADGET}/strings/0x409"
+echo "Anbernic" > "${GADGET}/strings/0x409/manufacturer"
+echo "RG40XXV rescue port" > "${GADGET}/strings/0x409/product"
+echo "rg40xxv0001" > "${GADGET}/strings/0x409/serialnumber"
+
+mkdir -p "${GADGET}/configs/c.1/strings/0x409"
+echo "rescue" > "${GADGET}/configs/c.1/strings/0x409/configuration"
+
+if [ "${has_net}" = "1" ]; then
+	mkdir -p "${GADGET}/functions/ecm.usb0"
+	echo 02:40:78:56:01:01 > "${GADGET}/functions/ecm.usb0/dev_addr"
+	echo 02:40:78:56:01:02 > "${GADGET}/functions/ecm.usb0/host_addr"
+	ln -sf "${GADGET}/functions/ecm.usb0" "${GADGET}/configs/c.1/ecm.usb0"
+fi
+
+if [ "${has_serial}" = "1" ]; then
+	mkdir -p "${GADGET}/functions/acm.GS0"
+	ln -sf "${GADGET}/functions/acm.GS0" "${GADGET}/configs/c.1/acm.GS0"
+fi
+
+if ! echo "${udc}" > "${GADGET}/UDC" 2>/dev/null; then
+	# The port can be latched to host mode; leave it alone.
+	teardown
+	echo "rg40xxv-usb-gadget: failed to bind ${udc}, port is in host mode"
+	exit 0
+fi
+
+if [ "${has_net}" = "1" ]; then
+	# NetworkManager must not touch this link (see 91-rg40xxv-usb0.conf).
+	for _ in $(seq 50); do
+		[ -e /sys/class/net/usb0 ] && break
+		sleep 0.1
+	done
+	ip link set usb0 up 2>/dev/null || true
+	ip addr replace 192.168.77.1/24 dev usb0 2>/dev/null || true
+fi
+
+if [ "${has_serial}" = "1" ]; then
+	for _ in $(seq 50); do
+		[ -e /dev/ttyGS0 ] && break
+		sleep 0.1
+	done
+	systemctl start rg40xxv-usb-console.service 2>/dev/null || true
+fi
+
+echo "rg40xxv-usb-gadget: ${MODE} ready (udc ${udc})"

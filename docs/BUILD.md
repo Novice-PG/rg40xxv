@@ -9,17 +9,24 @@
 | `userpatches/customize-image.sh` | `userpatches/customize-image.sh` |
 | `userpatches/rg40xxv/` | `userpatches/rg40xxv/` |
 
-Kernel and bootloader support is not in this repository. It is carried in the
-upstream PR branch `rg40xxv-upstream` of `Novice-PG/armbian-build`, based on
-`armbian/build` `main`:
+Kernel and bootloader support lives in `armbian/build` `main`:
 
-- `patch/kernel/archive/sunxi-6.18/patches.armbian/` — 32 patches for the
-  panel, TCON, PWM, joypad, AXP717, USB, SD, suspend and OPP work
-- `patch/kernel/archive/sunxi-6.18/dt_64/` — two DTS files (v1 and v2 panel)
-- `patch/u-boot/v2026.10-sunxi64/board_rg40xxv/` — two defconfigs, one per
-  memory batch
+- 6.18 (`BRANCH=current`) — merged in
+  [PR #11806](https://github.com/armbian/build/pull/11806):
+  `patch/kernel/archive/sunxi-6.18/patches.armbian/` with the panel, TCON,
+  PWM, joypad, AXP717, USB, SD, suspend and OPP patches,
+  `patch/kernel/archive/sunxi-6.18/dt_64/` with the two DTS files (v1 and v2
+  panel), and `patch/u-boot/v2026.10-sunxi64/board_rg40xxv/` with the two
+  defconfigs, one per memory batch.
+- 7.3 (`BRANCH=edge`) — proposed in
+  [PR #11889](https://github.com/armbian/build/pull/11889): the same board
+  support ported to `patch/kernel/archive/sunxi-7.3/`, plus
+  `config/kernel/linux-sunxi64-edge.config`. The RTL8821CS SDIO fix for 7.3
+  is [PR #11888](https://github.com/armbian/build/pull/11888); 6.18 already
+  has it through #11868.
 
-Those paths only exist once the branch is checked out.
+Both targets are enabled in the board configs (`KERNEL_TARGET="current,edge"`).
+Until the 7.3 PRs are merged, build 7.3 from the PR branches.
 
 ## Requirements
 
@@ -81,6 +88,14 @@ The image boots to the desktop with autologin. Default credentials are
 - The desktop image adds i3, the on-screen keyboard, the launcher, the emulator
   stack and the vendor panel firmware. All of it comes from
   `userpatches/rg40xxv/`.
+
+## Local rescue console (not upstream)
+
+`local/bsp/` holds a USB-C rescue console (serial + `192.168.77.1`) that is
+deliberately kept out of the upstream PRs. The handheld has no UART header and
+no keyboard, so this is the recovery path when networking is broken. See
+`local/bsp/README.md` for the files and the one-line board hook that enables
+the service.
 
 ## Build host problems seen in practice
 

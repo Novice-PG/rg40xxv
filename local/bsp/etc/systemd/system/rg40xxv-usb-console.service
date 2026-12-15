@@ -1,0 +1,20 @@
+[Unit]
+Description=Login prompt on the RG40XXV USB rescue port
+BindsTo=dev-ttyGS0.device
+After=dev-ttyGS0.device
+
+[Service]
+# Deliberately not getty@ttyGS0: Armbian overrides getty@ with
+# --autologin root for the built-in console, and this port must keep a
+# normal password login.
+ExecStart=-/sbin/agetty -o '-p -- \u' --noclear --noissue ttyGS0 115200
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/ttyGS0
+TTYReset=yes
+TTYVHangup=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -4,10 +4,12 @@ A working Armbian image for the Anbernic RG40XX V (Allwinner H700). The goal is
 a small, keyboard-free handheld that boots straight into a usable desktop, runs
 RetroArch and PPSSPP with the built-in gamepad, and suspends on the power key.
 
-Status: builds and runs on hardware. Board support is proposed upstream to
-`armbian/build` in [PR #11806](https://github.com/armbian/build/pull/11806);
-this repository carries the board files, the user patches and the notes until
-that lands.
+Status: builds and runs on hardware. 6.18 board support is merged upstream in
+`armbian/build` [PR #11806](https://github.com/armbian/build/pull/11806).
+7.3 support is proposed in [PR #11889](https://github.com/armbian/build/pull/11889)
+(board, DT and edge config) and [PR #11888](https://github.com/armbian/build/pull/11888)
+(RTL8821CS SDIO fix); this repository carries the desktop layer, the board
+files and the notes.
 
 ![Anbernic RG40XX V](images/rg40xxv.png)
 
