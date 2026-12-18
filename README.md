@@ -5,11 +5,11 @@ a small, keyboard-free handheld that boots straight into a usable desktop, runs
 RetroArch and PPSSPP with the built-in gamepad, and suspends on the power key.
 
 Status: builds and runs on hardware. 6.18 board support is merged upstream in
-`armbian/build` [PR #11806](https://github.com/armbian/build/pull/11806).
-7.3 support is proposed in [PR #11889](https://github.com/armbian/build/pull/11889)
-(board, DT and edge config) and [PR #11888](https://github.com/armbian/build/pull/11888)
-(RTL8821CS SDIO fix); this repository carries the desktop layer, the board
-files and the notes.
+`armbian/build` [PR #11906](https://github.com/armbian/build/pull/11906).
+7.3 support is proposed in
+[PR #11912](https://github.com/armbian/build/pull/11912); this repository
+carries the desktop layer, the board files and a snapshot of that hardware
+support.
 
 ![Anbernic RG40XX V](images/rg40xxv.png)
 
@@ -58,22 +58,27 @@ to make it look better, the GTK CSS, icons and wallpapers are plain files under
 | Video out | mini-HDMI |
 | Input | d-pad, ABXY, L1/L2/R1/R2, Start/Select/Menu, analog stick, RGB LED |
 
-Two images are produced, one per memory batch. They are not interchangeable:
-use `RG40XXV_DRAM=ddr3` (default) for LPDDR3 units and `RG40XXV_DRAM=ddr4` for
-LPDDR4 units.
+The upstream board is the LPDDR3 unit (`BOARD=anbernic-rg40xxv-ddr3`). There is
+no separate LPDDR4 board in `armbian/build`; the earlier `RG40XXV_DRAM=ddr4`
+switch has been dropped in favour of the upstream configuration.
 
 ## Build
 
 You need a Linux host with Docker (or a supported native build host) and the
-`armbian/build` tree. This repository supplies two board configs and a
-`userpatches/` overlay.
+`armbian/build` tree. This repository supplies the board configs, the 7.3
+hardware snapshot and a `userpatches/` overlay.
 
 ```bash
 git clone https://github.com/armbian/build
 cd build
 
-# copy this repository's files into the build tree
-cp /path/to/rg40xxv/board/*.conf config/boards/
+# board configs, 7.3 hardware snapshot and userpatches from this repository
+cp /path/to/rg40xxv/board/anbernic-rg40xxv-ddr3.csc \
+   /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
+cp /path/to/rg40xxv/config/kernel/linux-sunxi64-edge.config config/kernel/
+cp -a /path/to/rg40xxv/patch/kernel/archive/sunxi-7.3/. patch/kernel/archive/sunxi-7.3/
+cp -a /path/to/rg40xxv/patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/. \
+   patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/
 cp -a /path/to/rg40xxv/userpatches/* userpatches/
 
 ./compile.sh build \
@@ -81,7 +86,7 @@ cp -a /path/to/rg40xxv/userpatches/* userpatches/
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 ```
 
-Add `RG40XXV_DRAM=ddr4` before `./compile.sh` for LPDDR4 units. See
+For the 7.3 kernel use `BRANCH=edge`. See
 [docs/BUILD.md](docs/BUILD.md) for the exact tree layout, kernel patches and
 the known build-host issues.
 
@@ -89,16 +94,20 @@ the known build-host issues.
 
 ```
 board/                    board configs -> config/boards/
+config/kernel/            edge kernel config -> config/kernel/
+patch/kernel/archive/sunxi-7.3/  7.3 patch series + DTS + series.conf -> patch/kernel/
+patch/u-boot/             U-Boot defconfig patch -> patch/u-boot/
 userpatches/
   customize-image.sh      image customization hook
   rg40xxv/                desktop, launcher, emulators, theme, icons, firmware
 docs/                     build, hardware and credit notes
 images/                   device photo and screenshots
+local/                    local rescue console, not part of the upstream PR
 ```
 
-The kernel patches, DTS files and U-Boot defconfigs live in the upstream PR
-branch (`Novice-PG:rg40xxv-upstream` of `armbian/build`), not here. See
-[docs/BUILD.md](docs/BUILD.md).
+`patch/` and `config/kernel/` mirror the paths in `armbian/build`, so the copy
+above reproduces the hardware support of
+[PR #11912](https://github.com/armbian/build/pull/11912) exactly.
 
 ## Known limitations
 
@@ -109,7 +118,8 @@ branch (`Novice-PG:rg40xxv-upstream` of `armbian/build`), not here. See
   driver patch for beacon loss and background scan results.
 - HDMI output disables the internal panel while connected; there is no
   dual-screen mode.
-- LPDDR3 and LPDDR4 units need separate images.
+- The upstream board config covers the LPDDR3 unit only; LPDDR4 units need a
+  board config that is not part of `armbian/build` yet.
 - The image ships development credentials (`anbernic:anbernic`,
   `root:root`) so a fresh flash is reachable without a serial console. Change
   them before putting the device on an untrusted network.

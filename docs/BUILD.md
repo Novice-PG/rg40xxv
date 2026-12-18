@@ -4,29 +4,30 @@
 
 | Here | In `armbian/build` |
 |---|---|
-| `board/anbernic-rg40xxv.conf` | `config/boards/anbernic-rg40xxv.conf` |
+| `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` |
 | `board/anbernic-rg40xxv-i3.conf` | `config/boards/anbernic-rg40xxv-i3.conf` |
+| `config/kernel/linux-sunxi64-edge.config` | `config/kernel/linux-sunxi64-edge.config` |
+| `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` |
+| `patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/` | same |
 | `userpatches/customize-image.sh` | `userpatches/customize-image.sh` |
 | `userpatches/rg40xxv/` | `userpatches/rg40xxv/` |
 
-Kernel and bootloader support lives in `armbian/build` `main`:
+Board support is upstream:
 
 - 6.18 (`BRANCH=current`) — merged in
-  [PR #11806](https://github.com/armbian/build/pull/11806):
-  `patch/kernel/archive/sunxi-6.18/patches.armbian/` with the panel, TCON,
-  PWM, joypad, AXP717, USB, SD, suspend and OPP patches,
-  `patch/kernel/archive/sunxi-6.18/dt_64/` with the two DTS files (v1 and v2
-  panel), and `patch/u-boot/v2026.10-sunxi64/board_rg40xxv/` with the two
-  defconfigs, one per memory batch.
-- 7.3 (`BRANCH=edge`) — proposed in
-  [PR #11889](https://github.com/armbian/build/pull/11889): the same board
-  support ported to `patch/kernel/archive/sunxi-7.3/`, plus
-  `config/kernel/linux-sunxi64-edge.config`. The RTL8821CS SDIO fix for 7.3
-  is [PR #11888](https://github.com/armbian/build/pull/11888); 6.18 already
-  has it through #11868.
+  [PR #11906](https://github.com/armbian/build/pull/11906), commit
+  `ea9eb3dda`. Board config, DTS, U-Boot defconfig and the kernel patch set
+  live in `armbian/build` `main`; nothing needs to be copied for this branch.
+- 7.3 (`BRANCH=edge`) — [PR #11912](https://github.com/armbian/build/pull/11912).
+  This repository carries the exact hardware-support snapshot of that branch:
+  the board config, the two DTS files, the 24 patch files plus `series.conf`
+  under `patch/kernel/archive/sunxi-7.3/`, the U-Boot defconfig patch and the
+  edge kernel config changes. Copy them over a clean `armbian/build` `main`
+  checkout to build 7.3 before the PR is merged.
 
-Both targets are enabled in the board configs (`KERNEL_TARGET="current,edge"`).
-Until the 7.3 PRs are merged, build 7.3 from the PR branches.
+The upstream board is the LPDDR3 unit (`BOARD=anbernic-rg40xxv-ddr3`). There is
+no separate LPDDR4 board upstream; the earlier `RG40XXV_DRAM=ddr4` switch and
+`anbernic-rg40xxv.conf` are gone.
 
 ## Requirements
 
@@ -41,32 +42,36 @@ Until the 7.3 PRs are merged, build 7.3 from the PR branches.
 git clone https://github.com/armbian/build
 cd build
 
-# board configs and userpatches from this repository
-cp /path/to/rg40xxv/board/*.conf config/boards/
+# hardware support and desktop overlay from this repository
+cp /path/to/rg40xxv/board/anbernic-rg40xxv-ddr3.csc \
+   /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
+cp /path/to/rg40xxv/config/kernel/linux-sunxi64-edge.config config/kernel/
+cp -a /path/to/rg40xxv/patch/kernel/archive/sunxi-7.3/. patch/kernel/archive/sunxi-7.3/
+cp -a /path/to/rg40xxv/patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/. \
+   patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/
 cp -a /path/to/rg40xxv/userpatches/* userpatches/
 
-# LPDDR3 units (default)
 ./compile.sh build \
   BOARD=anbernic-rg40xxv-i3 BRANCH=current RELEASE=trixie \
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 
-# LPDDR4 units
-RG40XXV_DRAM=ddr4 ./compile.sh build \
-  BOARD=anbernic-rg40xxv-i3 BRANCH=current RELEASE=trixie \
+# 7.3 kernel with the snapshot above
+./compile.sh build \
+  BOARD=anbernic-rg40xxv-i3 BRANCH=edge RELEASE=trixie \
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 ```
 
-Use `BOARD=anbernic-rg40xxv` instead of `anbernic-rg40xxv-i3` for a minimal
+Use `BOARD=anbernic-rg40xxv-ddr3` instead of `anbernic-rg40xxv-i3` for a minimal
 image without the desktop.
 
-Output lands in `output/images/`, with `-ddr3` or `-ddr4` in the file name.
+Output lands in `output/images/`.
 
 ### Build only the kernel
 
 To check that the patch set applies without building an image:
 
 ```bash
-./compile.sh kernel BOARD=anbernic-rg40xxv BRANCH=current RELEASE=trixie
+./compile.sh kernel BOARD=anbernic-rg40xxv-ddr3 BRANCH=edge RELEASE=trixie
 ```
 
 ## Flash and first boot
@@ -82,12 +87,24 @@ The image boots to the desktop with autologin. Default credentials are
 
 ## Variations
 
-- `RG40XXV_DRAM=ddr4` selects the LPDDR4 U-Boot defconfig. There is no runtime
-  detection; the wrong image does not boot.
+- `BOARD=anbernic-rg40xxv-ddr3` builds the minimal (no desktop) image.
 - `BUILD_MINIMAL=yes` drops the desktop and most packages.
 - The desktop image adds i3, the on-screen keyboard, the launcher, the emulator
   stack and the vendor panel firmware. All of it comes from
   `userpatches/rg40xxv/`.
+
+## Kernel patch snapshot
+
+`patch/kernel/archive/sunxi-7.3/` is a copy of the 7.3 series from
+[PR #11912](https://github.com/armbian/build/pull/11912), not a fork of it:
+the patch files and `series.conf` are byte-identical to the PR branch
+`rg40xxv-73-cleanup` at `8ecfa19d5`. When the PR is updated, refresh this
+directory from that branch instead of editing patches here.
+
+The USB-C OTG role-switch fix (`drv-phy-sun4i-usb-fix-otg-host-mode.patch`)
+is part of the snapshot. It is hardware-verified on the device: USB-C to a PC
+gives `usb0-vbus=0`, an OTG hub plus stick enumerates and reports
+`usb0-vbus=1`, and unplugging returns to `usb0-vbus=0` with the UDC detached.
 
 ## Local rescue console (not upstream)
 
