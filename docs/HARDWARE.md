@@ -21,10 +21,13 @@
 ## Memory batches
 
 Anbernic shipped the board with LPDDR3 and later with LPDDR4. The DRAM setup
-lives in the U-Boot defconfig, so the images are not interchangeable:
+lives in the U-Boot defconfig, so the images are not interchangeable. Upstream
+`armbian/build` carries the LPDDR3 board only:
 
-- `anbernic_rg40xxv_defconfig` — LPDDR3
-- `anbernic_rg40xxv_ddr4_defconfig` — LPDDR4
+- `anbernic_rg40xxv_ddr3_defconfig` — LPDDR3 (upstream, 6.18 and 7.3)
+
+LPDDR4 is not part of upstream; the older local `RG40XXV_DRAM=ddr4` switch is
+not carried here.
 
 ## Panel
 
@@ -59,7 +62,8 @@ drop the link. The image ships:
 - scan MAC randomisation off
 - power save off on every connect
 - a driver patch that stops the chip from hiding neighbour access points from
-  scan results
+  scan results (`drv-net-wireless-rtw88-sdio-fix-interrupt-storm.patch`,
+  present in both the 6.18 and 7.3 upstream patch sets)
 
 ## HDMI
 

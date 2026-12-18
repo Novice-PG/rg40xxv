@@ -14,7 +14,9 @@ files and a reference snapshot of the merged hardware support.
 
 ## What you get
 
-- **Debian trixie, mainline kernel 6.18** (`sun50iw9` family), U-Boot 2026.10.
+- **Debian trixie, mainline kernel 6.18 or 7.3** (`sun50iw9` family), U-Boot
+  2026.10. 6.18 is `BRANCH=current`, 7.3 is `BRANCH=edge`; both board
+  support sets are merged upstream.
 - **i3 desktop** at 640x480 with a custom status bar, day/night theme, window
   buttons, and desktop icons that work with a d-pad.
 - **On-screen keyboard** with Chinese input (fcitx5 + kimpanel), driven by the
@@ -141,15 +143,16 @@ The board integration and scripts in this repository are GPL-2.0, matching
 ## 中文简介
 
 给 Anbernic RG40XX V（全志 H700）做的 Armbian 镜像：Debian trixie + 主线内核
-6.18 + i3 桌面，开机直接进桌面，手柄操作，能跑 RetroArch、PPSSPP 和 B 站客户端，
-支持 HDMI、休眠、亮度、电量。
+6.18（`BRANCH=current`）或 7.3（`BRANCH=edge`）+ i3 桌面，开机直接进桌面，手柄操作，
+能跑 RetroArch、PPSSPP 和 B 站客户端，支持 HDMI、休眠、亮度、电量。
 
 **关于界面：没有任何 UI 设计。作者不是设计出身，界面只是"能用"的程度。**
 图标、配色、间距都是功能性的选择，不是视觉方案。想改的话，GTK CSS、图标和壁纸
 都是 `userpatches/rg40xxv/` 下的普通文件，欢迎 PR。
 
-两种内存批次的机器需要分别构建：LPDDR3 用默认参数，LPDDR4 加
-`RG40XXV_DRAM=ddr4`。构建方法见 [docs/BUILD.md](docs/BUILD.md)。
+上游板级配置对应 LPDDR3 批次（`BOARD=anbernic-rg40xxv-ddr3`）；LPDDR4 批次目前
+没有上游板级配置，旧的 `RG40XXV_DRAM=ddr4` 开关已移除。构建方法见
+[docs/BUILD.md](docs/BUILD.md)。
 
 镜像默认带开发用密码（`anbernic:anbernic`、`root:root`），方便没有串口时
 第一次进系统，联网前请自行修改。

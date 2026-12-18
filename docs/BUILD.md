@@ -68,8 +68,14 @@ Output lands in `output/images/`.
 To check that the patch set applies without building an image:
 
 ```bash
+# 6.18 (current)
+./compile.sh kernel BOARD=anbernic-rg40xxv-ddr3 BRANCH=current RELEASE=trixie
+# 7.3 (edge)
 ./compile.sh kernel BOARD=anbernic-rg40xxv-ddr3 BRANCH=edge RELEASE=trixie
 ```
+
+Both branches are supported; pick `BRANCH=current` for 6.18 or `BRANCH=edge`
+for 7.3 wherever you build.
 
 ## Flash and first boot
 
@@ -120,8 +126,9 @@ the service.
 - **GHCR kernel bundle stalls.** The build pulls a ~340 MB shallow kernel git
   tarball from `ghcr.io`. On a slow international link the pull can fail with
   `PROTOCOL_ERROR`. Options: retry, use a domestic git mirror to clone
-  `linux-stable` at the required tag into `cache/git-bare/shallow-kernel-6.18`,
-  or pre-seed `cache/git-bundles/kernel/linux-shallow-6.18.git.tar`.
+  `linux-stable` at the required tag into `cache/git-bare/shallow-kernel-<ver>`
+  (`6.18` for `current`, `7.3` for `edge`), or pre-seed
+  `cache/git-bundles/kernel/linux-shallow-<ver>.git.tar`.
 - **`raw.githubusercontent.com` unreachable.** Set
   `GITHUB_MIRROR=ghproxy GHPROXY_ADDRESS=<proxy>` if your network blocks it,
   otherwise U-Boot version detection fails.
