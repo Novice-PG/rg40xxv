@@ -4,9 +4,11 @@
 
 | Here | In `armbian/build` | State upstream (`main`) |
 |---|---|---|
-| `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` | merged (#11912) |
+| `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` | merged (#11806, edge enabled #11912) |
 | `board/anbernic-rg40xxv-i3.conf` | `config/boards/anbernic-rg40xxv-i3.conf` | local overlay, copy it |
-| `config/kernel/linux-sunxi64-edge.config` | `config/kernel/linux-sunxi64-edge.config` | merged (#11912) |
+| `config/kernel/linux-sunxi64-current.config` | same | merged (#11806), 6.18 |
+| `config/kernel/linux-sunxi64-edge.config` | same | merged (#11912), 7.3 |
+| `config/optional/boards/anbernic-rg40xxv-ddr3/` | same | merged (#11806), bsp-cli |
 | `patch/kernel/archive/sunxi-6.18/` | `patch/kernel/archive/sunxi-6.18/` | merged (#11906), refreshed to 6.18.68 |
 | `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` | merged (#11912), rewritten to 7.3.9 |
 | `patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/` | same | merged (#11912) |
@@ -25,11 +27,11 @@ Board support is upstream:
   [PR #11912](https://github.com/armbian/build/pull/11912), merge commit
   `c4d814347` (2026-12-18), rewritten against 7.3.9.
 
-Everything hardware-related (board config, DTS, U-Boot defconfig, kernel
-patch set, edge kernel config) is in `armbian/build` `main`; nothing needs to
-be copied for either branch. The copies in `config/kernel/` and `patch/` are a
-byte-identical reference snapshot of merged `main` for building against an
-older `main` or diffing offline.
+Everything hardware-related (board config, bsp-cli files, DTS, U-Boot
+defconfig, kernel patch sets, current/edge kernel configs) is in
+`armbian/build` `main`; nothing needs to be copied for either branch. The
+copies in `config/` and `patch/` are a byte-identical reference snapshot of
+merged `main` for building against an older `main` or diffing offline.
 
 The upstream board is the LPDDR3 unit (`BOARD=anbernic-rg40xxv-ddr3`). There is
 no separate LPDDR4 board upstream; the earlier `RG40XXV_DRAM=ddr4` switch and
@@ -96,25 +98,36 @@ The image boots to the desktop with autologin. Default credentials are
 
 - `BOARD=anbernic-rg40xxv-ddr3` builds the minimal (no desktop) image.
 - `BUILD_MINIMAL=yes` drops the desktop and most packages.
-- The desktop image adds i3, the on-screen keyboard, the launcher, the emulator
-  stack and the vendor panel firmware. All of it comes from
-  `userpatches/rg40xxv/`.
+- The desktop image adds i3, the on-screen keyboard, the launcher and the
+  emulator stack from `userpatches/rg40xxv/`. Hardware files including the
+  panel firmware are installed by the upstream `bsp-cli` board package.
 
-## Kernel patch snapshot
+## Hardware snapshot
 
+`config/kernel/linux-sunxi64-current.config`,
+`config/kernel/linux-sunxi64-edge.config`,
+`config/optional/boards/anbernic-rg40xxv-ddr3/`,
 `patch/kernel/archive/sunxi-6.18/`, `patch/kernel/archive/sunxi-7.3/`,
-`patch/u-boot/`, `config/kernel/` and `board/anbernic-rg40xxv-ddr3.csc` are
-byte-identical to `armbian/build` `main` at `c4d814347` (2026-12-18):
+`patch/u-boot/` and `board/anbernic-rg40xxv-ddr3.csc` are byte-identical to
+`armbian/build` `main` at `c4d814347` (2026-12-18):
 
+- `config/optional/boards/anbernic-rg40xxv-ddr3/_packages/bsp-cli/`: the 16
+  bsp-cli files merged in [PR #11806](https://github.com/armbian/build/pull/11806)
+  — WiFi modprobe and NetworkManager setup, suspend rules, joypad hwdb, audio
+  mixer defaults, RGB helper, cpufreq boost, and the two panel firmware files
+  with their README.
+- `config/kernel/linux-sunxi64-current.config`: the 6.18 config including the
+  board options added in PR #11806 (`CONFIG_ROCKNIX_SINGLEADC_JOYPAD=m`,
+  `CONFIG_DRM_PANEL_MIPI=y`, `CONFIG_BACKLIGHT_PWM=y`, ...).
 - `sunxi-6.18/`: the current 6.18 file set from
   [PR #11906](https://github.com/armbian/build/pull/11906) after the
   post-merge cleanup and rewrite against 6.18.68 — 34 purpose-named patches,
   both DTS files and `series.conf`.
-- `sunxi-7.3/`: the [PR #11912](https://github.com/armbian/build/pull/11912)
-  set rewritten against 7.3.9 — 24 patches, both DTS files and `series.conf`
-  (post-merge version, including other PRs' unrelated patch renames).
-- `patch/u-boot/` and `config/kernel/linux-sunxi64-edge.config` for the
-  corresponding U-Boot defconfig and edge kernel config.
+- `sunxi-7.3/` and `config/kernel/linux-sunxi64-edge.config`: the
+  [PR #11912](https://github.com/armbian/build/pull/11912) set rewritten
+  against 7.3.9 — 24 patches, both DTS files and `series.conf` (post-merge
+  version, including other PRs' unrelated patch renames).
+- `patch/u-boot/`: the corresponding U-Boot defconfig patch.
 
 When `main` moves, refresh these directories from `main` instead of editing
 patches here.

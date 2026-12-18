@@ -7,7 +7,8 @@
 # softens it (tested 0 vs 1500 ms on hardware).
 #
 # Runs before alsa-restore/PipeWire, so the value is in place for the first
-# PCM open at boot.
+# PCM open at boot.  The card name is "H616 Audio Codec" in both 6.18.68 and
+# 7.3.9 (sound/soc/sunxi/sun4i-codec.c).
 P="/sys/kernel/debug/asoc/H616 Audio Codec/dapm_pop_time"
 i=0
 while [ ! -e "$P" ] && [ "$i" -lt 200 ]; do

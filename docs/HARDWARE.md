@@ -4,6 +4,12 @@ Upstream support: mainline 6.18.68 (`BRANCH=current`) and 7.3.9
 (`BRANCH=edge`), both via `BOOTPATCHDIR="v2026.10-sunxi64"` and
 `BOOTBRANCH_BOARD="tag:v2026.10"`.
 
+The board userspace files live upstream in
+`config/optional/boards/anbernic-rg40xxv-ddr3/_packages/bsp-cli/` (WiFi
+options, NetworkManager dispatcher, suspend rules, joypad hwdb, audio mixer
+defaults, RGB helper, cpufreq boost and panel firmware). They are mirrored
+byte-identically under `config/optional/` in this repository.
+
 ## Device
 
 | Part | Detail |
@@ -43,8 +49,8 @@ sequences:
 
 The default device tree uses the v2 firmware. The `.panel` files are generated
 from the panel vendor's init sequence with kikuchan98's panel firmware
-generator; they are data, not GPL source, and they live in `bsp-cli` under
-`lib/firmware/panels/`.
+generator; they live in `bsp-cli` under `lib/firmware/panels/`, alongside
+`README.rg40xxv` recording the ROCKNIX source and license note.
 
 ## Power and suspend
 
@@ -80,6 +86,6 @@ outputs are driven by the same DRM device, so there is no dual-screen mode.
 - The analog stick is sampled through one ADC channel and an external mux; the
   ROCKNIX single-ADC driver exposes it as a normal input device with force
   feedback.
-- The RGB LED around the stick is driven over I2C by an MCU. The userspace
-  helper talks to it at 15 fps; slower update rates trip the MCU watchdog and
-  the LED turns off.
+- The RGB LED around the stick is driven over UART5 (`/dev/ttyS2`, 115200
+  8N1) by an MCU. The userspace helper refreshes it at about 15 fps; slower
+  update rates trip the MCU watchdog and the LED turns off.

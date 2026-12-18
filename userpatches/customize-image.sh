@@ -85,6 +85,9 @@ RG40XXV_BakeLocale() {
 #   rtw88/main.c:1359   rtw_update_lps_deep_mode() honours disable_lps_deep
 #   mac80211/mlme.c:71  beacon_loss_count = 7   (module_param, 0644)
 #   mac80211/mlme.c:86  probe_wait_ms     = 500 (module_param, 0644)
+# The same options are shipped upstream by bsp-cli
+# (config/optional/boards/anbernic-rg40xxv-ddr3/_packages/bsp-cli/); these
+# writes keep the overlay self-contained when building against older main.
 RG40XXV_HardenWifi() {
 	echo "RG40XXV: hardening rtw88 / mac80211 beacon-loss handling"
 	cat > /etc/modprobe.d/rg40xxv-wifi.conf <<- 'MODEOF'

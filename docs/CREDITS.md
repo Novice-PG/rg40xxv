@@ -26,10 +26,11 @@ projects. Files copied or adapted from them keep their original licenses.
 - **Linux sunxi, DRM, Panfrost and ASoC maintainers** — GPL-2.0. The patches
   touch their subsystems and carry their code.
 
-- **Panel init firmware** (`lib/firmware/panels/*.panel`) — generated data, not
-  GPL source. It is produced from the panel vendor's init sequence with
-  kikuchan98's generator. No license is asserted here; if the panel vendor or
-  Anbernic objects, the files can be dropped and the panel handled separately.
+- **Panel init firmware** (`lib/firmware/panels/*.panel`) — generated data
+  distributed by ROCKNIX (ROCKNIX licenses the files it wrote under GPL-2.0;
+  see `config/optional/boards/anbernic-rg40xxv-ddr3/_packages/bsp-cli/lib/firmware/panels/README.rg40xxv`).
+  It is produced from the panel vendor's init sequence with kikuchan98's
+  generator; the panel makers publish no command values.
 
 - **Realtek RTL8821CS firmware** — not included. `firmware-realtek` in Debian
   provides `rtl8821cs_fw.bin` and `rtl8821cs_config.bin`. If your distribution

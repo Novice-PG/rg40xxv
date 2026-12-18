@@ -93,7 +93,9 @@ the known build-host issues.
 
 ```
 board/                    i3 board config -> config/boards/
-config/kernel/            reference copy of upstream edge kernel config
+config/kernel/            reference copies of upstream 6.18/7.3 kernel configs
+config/optional/boards/anbernic-rg40xxv-ddr3/
+                          reference copy of upstream bsp-cli files
 patch/kernel/archive/sunxi-6.18/ reference copy of upstream 6.18 patches + DTS
 patch/kernel/archive/sunxi-7.3/  reference copy of upstream 7.3 patches + DTS
 patch/u-boot/             reference copy of upstream U-Boot defconfig patch
@@ -106,11 +108,17 @@ local/                    local rescue console, not part of the upstream PR
 ```
 
 `board/anbernic-rg40xxv-i3.conf` sources the upstream
-`anbernic-rg40xxv-ddr3.csc` for all hardware settings. The `patch/` and
-`config/kernel/` trees are byte-identical snapshots of the hardware support in
-`armbian/build` `main` at `c4d814347`: `patch/kernel/archive/sunxi-6.18/`
-from [PR #11906](https://github.com/armbian/build/pull/11906) (refreshed
-against 6.18.68) and `patch/kernel/archive/sunxi-7.3/` plus
+`anbernic-rg40xxv-ddr3.csc` for all hardware settings; the `armbian-bsp-cli`
+board files (WiFi, suspend, joypad hwdb, audio, RGB, panel firmware, cpufreq
+boost) come from the same upstream board and are mirrored under
+`config/optional/boards/anbernic-rg40xxv-ddr3/`. The `config/` and `patch/`
+trees are byte-identical snapshots of the hardware support in `armbian/build`
+`main` at `c4d814347`: board config and bsp-cli from
+[PR #11806](https://github.com/armbian/build/pull/11806),
+`patch/kernel/archive/sunxi-6.18/` and
+`config/kernel/linux-sunxi64-current.config` from
+[PR #11906](https://github.com/armbian/build/pull/11906) (refreshed against
+6.18.68), and `patch/kernel/archive/sunxi-7.3/` plus
 `config/kernel/linux-sunxi64-edge.config` from
 [PR #11912](https://github.com/armbian/build/pull/11912) (rewritten against
 7.3.9). Current `main` already contains them, so the copies are only needed to
