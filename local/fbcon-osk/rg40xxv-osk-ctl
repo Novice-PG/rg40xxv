@@ -1,0 +1,73 @@
+#!/bin/sh
+# Control the RG40XX V on-screen keyboard service.
+# Turning it off restores the gamepad and volume buttons to stock behaviour.
+set -u
+SERVICE=rg40xxv-osk
+
+usage() {
+	cat >&2 <<'EOF'
+Usage: rg40xxv-osk-ctl COMMAND
+
+Commands (root required except status):
+  on, enable     enable autostart at boot and start the OSK now
+  off, disable   stop the OSK now and disable autostart (buttons restored)
+  start          start the OSK now without changing autostart
+  stop           stop the OSK now without changing autostart
+  restart        restart the OSK now
+  status         show autostart and running state
+EOF
+}
+
+need_root() {
+	if [ "$(id -u)" -ne 0 ]; then
+		echo "rg40xxv-osk-ctl: must be run as root" >&2
+		exit 1
+	fi
+}
+
+case "${1:-status}" in
+status)
+	if systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then
+		echo "autostart: enabled"
+	else
+		echo "autostart: disabled"
+	fi
+	if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+		echo "running: yes"
+	else
+		echo "running: no"
+	fi
+	;;
+on|enable)
+	need_root
+	systemctl enable --now "$SERVICE"
+	echo "rg40xxv-osk: autostart enabled, running"
+	;;
+off|disable)
+	need_root
+	systemctl disable --now "$SERVICE"
+	echo "rg40xxv-osk: stopped, autostart disabled; buttons restored"
+	;;
+start)
+	need_root
+	systemctl start "$SERVICE"
+	echo "rg40xxv-osk: started"
+	;;
+stop)
+	need_root
+	systemctl stop "$SERVICE"
+	echo "rg40xxv-osk: stopped; buttons restored"
+	;;
+restart)
+	need_root
+	systemctl restart "$SERVICE"
+	echo "rg40xxv-osk: restarted"
+	;;
+-h|--help|help)
+	usage
+	;;
+*)
+	usage
+	exit 2
+	;;
+esac

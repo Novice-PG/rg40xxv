@@ -1,0 +1,19 @@
+[Unit]
+Description=RG40XX V fbcon on-screen keyboard
+Documentation=file:/usr/local/share/rg40xxv-osk/README.md
+After=local-fs.target systemd-udevd.service sound.target
+Wants=sound.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe uinput
+ExecStartPre=/bin/sh -c 'i=0; while [ "$i" -lt 150 ] && { [ ! -e /dev/input/by-path/platform-rocknix-singleadc-joypad-event-joystick ] || [ ! -e /dev/input/by-path/platform-gpio-keys-volume-event ]; }; do i=$((i+1)); sleep 0.2; done'
+ExecStart=/usr/local/bin/rg40xxv-osk --gamepad /dev/input/by-path/platform-rocknix-singleadc-joypad-event-joystick --volume /dev/input/by-path/platform-gpio-keys-volume-event --tty /dev/tty1
+Restart=on-failure
+RestartSec=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

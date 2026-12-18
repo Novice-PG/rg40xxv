@@ -1,0 +1,39 @@
+#!/bin/sh
+# RG40XX V volume keys: adjust the ALSA mixer.
+# Argument is an amixer delta ("5%+" / "5%-") or "toggle".
+delta="${1:-5%+}"
+
+# Debounce held-key repeat from evdev (~25 events/s) to ~4 steps/s.
+_stamp="${XDG_RUNTIME_DIR:-/tmp}/.rg40xxv-volume.stamp"
+_now=$(date +%s%N 2>/dev/null)
+case "$_now" in
+	*[!0-9]*|"") _now=0 ;;
+esac
+_prev=$(cat "$_stamp" 2>/dev/null)
+case "$_prev" in
+	*[!0-9]*|"") _prev=0 ;;
+esac
+if [ "$_now" -gt 0 ] && [ "$_prev" -gt 0 ] && [ $((_now - _prev)) -lt 250000000 ]; then
+	exit 0
+fi
+[ "$_now" -gt 0 ] && printf '%s\n' "$_now" > "$_stamp" 2>/dev/null
+
+for ctl in "Line Out" DAC Master Headphone Speaker "Power Amplifier" PCM; do
+	out=$(amixer -c 0 sget "$ctl" 2>/dev/null) || continue
+	if [ "$delta" = "toggle" ]; then
+		case "$out" in
+			*switch*)
+				amixer -c 0 -q sset "$ctl" toggle >/dev/null 2>&1 && exit 0
+				;;
+		esac
+	else
+		case "$out" in
+			*volume*)
+				amixer -c 0 -q sset "$ctl" "$delta" >/dev/null 2>&1 && exit 0
+				;;
+		esac
+	fi
+done
+
+echo "rg40xxv-volume: no usable mixer control" >&2
+exit 1
