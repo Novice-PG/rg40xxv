@@ -2,28 +2,30 @@
 
 ## What this repository contains, and where it goes
 
-| Here | In `armbian/build` |
-|---|---|
-| `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` |
-| `board/anbernic-rg40xxv-i3.conf` | `config/boards/anbernic-rg40xxv-i3.conf` |
-| `config/kernel/linux-sunxi64-edge.config` | `config/kernel/linux-sunxi64-edge.config` |
-| `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` |
-| `patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/` | same |
-| `userpatches/customize-image.sh` | `userpatches/customize-image.sh` |
-| `userpatches/rg40xxv/` | `userpatches/rg40xxv/` |
+| Here | In `armbian/build` | State upstream (`main`) |
+|---|---|---|
+| `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` | merged (#11912) |
+| `board/anbernic-rg40xxv-i3.conf` | `config/boards/anbernic-rg40xxv-i3.conf` | local overlay, copy it |
+| `config/kernel/linux-sunxi64-edge.config` | `config/kernel/linux-sunxi64-edge.config` | merged (#11912) |
+| `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` | merged (#11912) |
+| `patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/` | same | merged (#11912) |
+| `userpatches/customize-image.sh` | `userpatches/customize-image.sh` | local overlay, copy it |
+| `userpatches/rg40xxv/` | `userpatches/rg40xxv/` | local overlay, copy it |
 
 Board support is upstream:
 
 - 6.18 (`BRANCH=current`) — merged in
   [PR #11906](https://github.com/armbian/build/pull/11906), commit
-  `ea9eb3dda`. Board config, DTS, U-Boot defconfig and the kernel patch set
-  live in `armbian/build` `main`; nothing needs to be copied for this branch.
-- 7.3 (`BRANCH=edge`) — [PR #11912](https://github.com/armbian/build/pull/11912).
-  This repository carries the exact hardware-support snapshot of that branch:
-  the board config, the two DTS files, the 24 patch files plus `series.conf`
-  under `patch/kernel/archive/sunxi-7.3/`, the U-Boot defconfig patch and the
-  edge kernel config changes. Copy them over a clean `armbian/build` `main`
-  checkout to build 7.3 before the PR is merged.
+  `ea9eb3dda`.
+- 7.3 (`BRANCH=edge`) — merged in
+  [PR #11912](https://github.com/armbian/build/pull/11912), merge commit
+  `c4d814347` (2026-12-18).
+
+Everything hardware-related (board config, DTS, U-Boot defconfig, kernel
+patch set, edge kernel config) is in `armbian/build` `main`; nothing needs to
+be copied for either branch. The copies in `config/kernel/` and `patch/` are a
+byte-identical reference snapshot of merged `main` for building against an
+older `main` or diffing offline.
 
 The upstream board is the LPDDR3 unit (`BOARD=anbernic-rg40xxv-ddr3`). There is
 no separate LPDDR4 board upstream; the earlier `RG40XXV_DRAM=ddr4` switch and
@@ -42,20 +44,15 @@ no separate LPDDR4 board upstream; the earlier `RG40XXV_DRAM=ddr4` switch and
 git clone https://github.com/armbian/build
 cd build
 
-# hardware support and desktop overlay from this repository
-cp /path/to/rg40xxv/board/anbernic-rg40xxv-ddr3.csc \
-   /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
-cp /path/to/rg40xxv/config/kernel/linux-sunxi64-edge.config config/kernel/
-cp -a /path/to/rg40xxv/patch/kernel/archive/sunxi-7.3/. patch/kernel/archive/sunxi-7.3/
-cp -a /path/to/rg40xxv/patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/. \
-   patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/
+# desktop overlay only; hardware support is already in upstream main
+cp /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
 cp -a /path/to/rg40xxv/userpatches/* userpatches/
 
 ./compile.sh build \
   BOARD=anbernic-rg40xxv-i3 BRANCH=current RELEASE=trixie \
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 
-# 7.3 kernel with the snapshot above
+# 7.3 kernel
 ./compile.sh build \
   BOARD=anbernic-rg40xxv-i3 BRANCH=edge RELEASE=trixie \
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
@@ -95,11 +92,13 @@ The image boots to the desktop with autologin. Default credentials are
 
 ## Kernel patch snapshot
 
-`patch/kernel/archive/sunxi-7.3/` is a copy of the 7.3 series from
-[PR #11912](https://github.com/armbian/build/pull/11912), not a fork of it:
-the patch files and `series.conf` are byte-identical to the PR branch
-`rg40xxv-73-cleanup` at `8ecfa19d5`. When the PR is updated, refresh this
-directory from that branch instead of editing patches here.
+`patch/kernel/archive/sunxi-7.3/`, `patch/u-boot/`, `config/kernel/` and
+`board/anbernic-rg40xxv-ddr3.csc` are byte-identical to `armbian/build` `main`
+at merge commit `c4d814347` ([PR #11912](https://github.com/armbian/build/pull/11912),
+merged 2026-12-18): the 24 patches, the two DTS files, the U-Boot defconfig
+patch, `series.conf` (post-merge version, including other PRs' unrelated
+patch renames) and `linux-sunxi64-edge.config`. When `main` moves, refresh
+this directory from `main` instead of editing patches here.
 
 The USB-C OTG role-switch fix (`drv-phy-sun4i-usb-fix-otg-host-mode.patch`)
 is part of the snapshot. It is hardware-verified on the device: USB-C to a PC

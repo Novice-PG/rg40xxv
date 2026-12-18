@@ -4,12 +4,11 @@ A working Armbian image for the Anbernic RG40XX V (Allwinner H700). The goal is
 a small, keyboard-free handheld that boots straight into a usable desktop, runs
 RetroArch and PPSSPP with the built-in gamepad, and suspends on the power key.
 
-Status: builds and runs on hardware. 6.18 board support is merged upstream in
-`armbian/build` [PR #11906](https://github.com/armbian/build/pull/11906).
-7.3 support is proposed in
-[PR #11912](https://github.com/armbian/build/pull/11912); this repository
-carries the desktop layer, the board files and a snapshot of that hardware
-support.
+Status: builds and runs on hardware. Both kernel targets are merged upstream in
+`armbian/build`: 6.18 in [PR #11906](https://github.com/armbian/build/pull/11906)
+and 7.3 in [PR #11912](https://github.com/armbian/build/pull/11912) (merge
+commit `c4d814347`). This repository carries the desktop layer, the board
+files and a reference snapshot of the merged hardware support.
 
 ![Anbernic RG40XX V](images/rg40xxv.png)
 
@@ -65,20 +64,16 @@ switch has been dropped in favour of the upstream configuration.
 ## Build
 
 You need a Linux host with Docker (or a supported native build host) and the
-`armbian/build` tree. This repository supplies the board configs, the 7.3
-hardware snapshot and a `userpatches/` overlay.
+`armbian/build` tree. Hardware support for both kernel branches is upstream in
+`main`; this repository supplies the i3 desktop board config and the
+`userpatches/` overlay.
 
 ```bash
 git clone https://github.com/armbian/build
 cd build
 
-# board configs, 7.3 hardware snapshot and userpatches from this repository
-cp /path/to/rg40xxv/board/anbernic-rg40xxv-ddr3.csc \
-   /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
-cp /path/to/rg40xxv/config/kernel/linux-sunxi64-edge.config config/kernel/
-cp -a /path/to/rg40xxv/patch/kernel/archive/sunxi-7.3/. patch/kernel/archive/sunxi-7.3/
-cp -a /path/to/rg40xxv/patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/. \
-   patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/
+# desktop overlay only; board support is already in upstream main
+cp /path/to/rg40xxv/board/anbernic-rg40xxv-i3.conf config/boards/
 cp -a /path/to/rg40xxv/userpatches/* userpatches/
 
 ./compile.sh build \
@@ -86,17 +81,18 @@ cp -a /path/to/rg40xxv/userpatches/* userpatches/
   BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 ```
 
-For the 7.3 kernel use `BRANCH=edge`. See
+`BRANCH=current` builds 6.18 and `BRANCH=edge` builds 7.3. For a minimal image
+without the desktop use `BOARD=anbernic-rg40xxv-ddr3` and copy nothing. See
 [docs/BUILD.md](docs/BUILD.md) for the exact tree layout, kernel patches and
 the known build-host issues.
 
 ## Repository layout
 
 ```
-board/                    board configs -> config/boards/
-config/kernel/            edge kernel config -> config/kernel/
-patch/kernel/archive/sunxi-7.3/  7.3 patch series + DTS + series.conf -> patch/kernel/
-patch/u-boot/             U-Boot defconfig patch -> patch/u-boot/
+board/                    i3 board config -> config/boards/
+config/kernel/            reference copy of upstream edge kernel config
+patch/kernel/archive/sunxi-7.3/  reference copy of upstream 7.3 patches + DTS
+patch/u-boot/             reference copy of upstream U-Boot defconfig patch
 userpatches/
   customize-image.sh      image customization hook
   rg40xxv/                desktop, launcher, emulators, theme, icons, firmware
@@ -105,9 +101,12 @@ images/                   device photo and screenshots
 local/                    local rescue console, not part of the upstream PR
 ```
 
-`patch/` and `config/kernel/` mirror the paths in `armbian/build`, so the copy
-above reproduces the hardware support of
-[PR #11912](https://github.com/armbian/build/pull/11912) exactly.
+`board/anbernic-rg40xxv-i3.conf` sources the upstream
+`anbernic-rg40xxv-ddr3.csc` for all hardware settings. The `patch/` and
+`config/kernel/` trees are a byte-identical snapshot of the hardware support
+merged in [PR #11912](https://github.com/armbian/build/pull/11912)
+(`c4d814347`); current `main` already contains them, so they are only needed
+to build against an older `main` or to diff offline.
 
 ## Known limitations
 
