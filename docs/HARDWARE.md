@@ -1,5 +1,9 @@
 # Hardware notes
 
+Upstream support: mainline 6.18.68 (`BRANCH=current`) and 7.3.9
+(`BRANCH=edge`), both via `BOOTPATCHDIR="v2026.10-sunxi64"` and
+`BOOTBRANCH_BOARD="tag:v2026.10"`.
+
 ## Device
 
 | Part | Detail |

@@ -6,17 +6,18 @@ RetroArch and PPSSPP with the built-in gamepad, and suspends on the power key.
 
 Status: builds and runs on hardware. Both kernel targets are merged upstream in
 `armbian/build`: 6.18 in [PR #11906](https://github.com/armbian/build/pull/11906)
-and 7.3 in [PR #11912](https://github.com/armbian/build/pull/11912) (merge
-commit `c4d814347`). This repository carries the desktop layer, the board
-files and a reference snapshot of the merged hardware support.
+(currently 6.18.68, refreshed in `main` by `c877ac9bd`) and 7.3 in
+[PR #11912](https://github.com/armbian/build/pull/11912) (merge commit
+`c4d814347`, rewritten against 7.3.9). This repository carries the desktop
+layer, the board files and reference snapshots of both hardware support sets.
 
 ![Anbernic RG40XX V](images/rg40xxv.png)
 
 ## What you get
 
 - **Debian trixie, mainline kernel 6.18 or 7.3** (`sun50iw9` family), U-Boot
-  2026.10. 6.18 is `BRANCH=current`, 7.3 is `BRANCH=edge`; both board
-  support sets are merged upstream.
+  2026.10. 6.18 (now 6.18.68) is `BRANCH=current`, 7.3 (now 7.3.9) is
+  `BRANCH=edge`; both board support sets are merged upstream.
 - **i3 desktop** at 640x480 with a custom status bar, day/night theme, window
   buttons, and desktop icons that work with a d-pad.
 - **On-screen keyboard** with Chinese input (fcitx5 + kimpanel), driven by the
@@ -93,6 +94,7 @@ the known build-host issues.
 ```
 board/                    i3 board config -> config/boards/
 config/kernel/            reference copy of upstream edge kernel config
+patch/kernel/archive/sunxi-6.18/ reference copy of upstream 6.18 patches + DTS
 patch/kernel/archive/sunxi-7.3/  reference copy of upstream 7.3 patches + DTS
 patch/u-boot/             reference copy of upstream U-Boot defconfig patch
 userpatches/
@@ -105,10 +107,14 @@ local/                    local rescue console, not part of the upstream PR
 
 `board/anbernic-rg40xxv-i3.conf` sources the upstream
 `anbernic-rg40xxv-ddr3.csc` for all hardware settings. The `patch/` and
-`config/kernel/` trees are a byte-identical snapshot of the hardware support
-merged in [PR #11912](https://github.com/armbian/build/pull/11912)
-(`c4d814347`); current `main` already contains them, so they are only needed
-to build against an older `main` or to diff offline.
+`config/kernel/` trees are byte-identical snapshots of the hardware support in
+`armbian/build` `main` at `c4d814347`: `patch/kernel/archive/sunxi-6.18/`
+from [PR #11906](https://github.com/armbian/build/pull/11906) (refreshed
+against 6.18.68) and `patch/kernel/archive/sunxi-7.3/` plus
+`config/kernel/linux-sunxi64-edge.config` from
+[PR #11912](https://github.com/armbian/build/pull/11912) (rewritten against
+7.3.9). Current `main` already contains them, so the copies are only needed to
+build against an older `main` or to diff offline.
 
 ## Known limitations
 

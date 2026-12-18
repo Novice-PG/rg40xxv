@@ -80,8 +80,8 @@ RG40XXV_BakeLocale() {
 #     -> wait probe_wait_ms=500, then deauth with reason 4
 #
 # Both halves of that loop are tunables, so fix them from the image rather
-# than patching mac80211. Verified against both 6.18.53 and 7.3.9 source
-# (identical symbols, defaults and line numbers in both trees):
+# than patching mac80211. Verified against 6.18.53, 6.18.68 and 7.3.9 source
+# (identical symbols, defaults and line numbers in all three trees):
 #   rtw88/main.c:1359   rtw_update_lps_deep_mode() honours disable_lps_deep
 #   mac80211/mlme.c:71  beacon_loss_count = 7   (module_param, 0644)
 #   mac80211/mlme.c:86  probe_wait_ms     = 500 (module_param, 0644)

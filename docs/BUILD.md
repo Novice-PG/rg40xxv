@@ -7,7 +7,8 @@
 | `board/anbernic-rg40xxv-ddr3.csc` | `config/boards/anbernic-rg40xxv-ddr3.csc` | merged (#11912) |
 | `board/anbernic-rg40xxv-i3.conf` | `config/boards/anbernic-rg40xxv-i3.conf` | local overlay, copy it |
 | `config/kernel/linux-sunxi64-edge.config` | `config/kernel/linux-sunxi64-edge.config` | merged (#11912) |
-| `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` | merged (#11912) |
+| `patch/kernel/archive/sunxi-6.18/` | `patch/kernel/archive/sunxi-6.18/` | merged (#11906), refreshed to 6.18.68 |
+| `patch/kernel/archive/sunxi-7.3/` | `patch/kernel/archive/sunxi-7.3/` | merged (#11912), rewritten to 7.3.9 |
 | `patch/u-boot/v2026.10-sunxi64/board_anbernic-rg40xxv-ddr3/` | same | merged (#11912) |
 | `userpatches/customize-image.sh` | `userpatches/customize-image.sh` | local overlay, copy it |
 | `userpatches/rg40xxv/` | `userpatches/rg40xxv/` | local overlay, copy it |
@@ -16,10 +17,13 @@ Board support is upstream:
 
 - 6.18 (`BRANCH=current`) — merged in
   [PR #11906](https://github.com/armbian/build/pull/11906), commit
-  `ea9eb3dda`.
+  `ea9eb3dda`; later refreshed in `main` against 6.18.68 (`c877ac9bd`,
+  `34efae4a2`, `d7d6de28a`, `39c53c617`, `85b8b0cb3`): the board DTS is
+  standalone and the patches are named by purpose. This repository mirrors
+  that current 6.18 file set.
 - 7.3 (`BRANCH=edge`) — merged in
   [PR #11912](https://github.com/armbian/build/pull/11912), merge commit
-  `c4d814347` (2026-12-18).
+  `c4d814347` (2026-12-18), rewritten against 7.3.9.
 
 Everything hardware-related (board config, DTS, U-Boot defconfig, kernel
 patch set, edge kernel config) is in `armbian/build` `main`; nothing needs to
@@ -98,13 +102,22 @@ The image boots to the desktop with autologin. Default credentials are
 
 ## Kernel patch snapshot
 
-`patch/kernel/archive/sunxi-7.3/`, `patch/u-boot/`, `config/kernel/` and
-`board/anbernic-rg40xxv-ddr3.csc` are byte-identical to `armbian/build` `main`
-at merge commit `c4d814347` ([PR #11912](https://github.com/armbian/build/pull/11912),
-merged 2026-12-18): the 24 patches, the two DTS files, the U-Boot defconfig
-patch, `series.conf` (post-merge version, including other PRs' unrelated
-patch renames) and `linux-sunxi64-edge.config`. When `main` moves, refresh
-this directory from `main` instead of editing patches here.
+`patch/kernel/archive/sunxi-6.18/`, `patch/kernel/archive/sunxi-7.3/`,
+`patch/u-boot/`, `config/kernel/` and `board/anbernic-rg40xxv-ddr3.csc` are
+byte-identical to `armbian/build` `main` at `c4d814347` (2026-12-18):
+
+- `sunxi-6.18/`: the current 6.18 file set from
+  [PR #11906](https://github.com/armbian/build/pull/11906) after the
+  post-merge cleanup and rewrite against 6.18.68 — 34 purpose-named patches,
+  both DTS files and `series.conf`.
+- `sunxi-7.3/`: the [PR #11912](https://github.com/armbian/build/pull/11912)
+  set rewritten against 7.3.9 — 24 patches, both DTS files and `series.conf`
+  (post-merge version, including other PRs' unrelated patch renames).
+- `patch/u-boot/` and `config/kernel/linux-sunxi64-edge.config` for the
+  corresponding U-Boot defconfig and edge kernel config.
+
+When `main` moves, refresh these directories from `main` instead of editing
+patches here.
 
 The USB-C OTG role-switch fix (`drv-phy-sun4i-usb-fix-otg-host-mode.patch`)
 is part of the snapshot. It is hardware-verified on the device: USB-C to a PC
